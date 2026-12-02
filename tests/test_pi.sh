@@ -267,6 +267,49 @@ assert_eq "PI_REASONING other than 0 or 1 is refused" 1 "$_pr_rc"
 assert_eq "PI_REASONING is forwarded to the container" $'-e\nPI_REASONING=1' \
     "$(PI_REASONING=1 agent_docker_auth '' '' '' '' 2>/dev/null \
         | head -n 2)"
+# PI_OPENROUTER_ROUTING: OpenRouter's provider routing on every request
+# of the openrouter provider, and never on another provider's.
+_pr_routing='{"zdr": true, "data_collection": "deny"}'
+PI_API_KEY='!not-a-shell-command' PI_BASE_URL=https://openrouter.ai/api/v1 \
+    PI_OPENROUTER_ROUTING="$_pr_routing" \
+    SWARM_MODEL=openrouter/z-ai/glm-5.4 agent_settings "$WORK/workspace"
+assert_eq "routing reaches the openrouter provider" \
+    '{"zdr":true,"data_collection":"deny"}' \
+    "$(jq -c '.providers.openrouter.compat.openRouterRouting' \
+        "$PI_CODING_AGENT_DIR/models.json")"
+assert_eq "routing keeps the base URL and the model" \
+    'https://openrouter.ai/api/v1 z-ai/glm-5.4' \
+    "$(jq -r '.providers.openrouter | "\(.baseUrl) \(.models[0].id)"' \
+        "$PI_CODING_AGENT_DIR/models.json")"
+PI_API_KEY='!not-a-shell-command' PI_BASE_URL=https://example.test \
+    PI_OPENROUTER_ROUTING="$_pr_routing" \
+    SWARM_MODEL=openai/custom-model agent_settings "$WORK/workspace"
+assert_eq "routing never reaches another provider" null \
+    "$(jq -c '.providers.openai.compat' "$PI_CODING_AGENT_DIR/models.json")"
+rm -f "$PI_CODING_AGENT_DIR/models.json"
+PI_API_KEY='!not-a-shell-command' PI_OPENROUTER_ROUTING="$_pr_routing" \
+    SWARM_MODEL=openrouter/z-ai/glm-5.4 agent_settings "$WORK/workspace"
+assert_eq "routing without base_url still reaches models.json" \
+    '["openrouter"] {"zdr":true,"data_collection":"deny"}' \
+    "$(jq -r '"\(.providers | keys) \(.providers.openrouter |
+        select(keys == ["compat"]) | .compat.openRouterRouting)"' \
+        "$PI_CODING_AGENT_DIR/models.json")"
+for _pr_bad in 'not json' '[1]' '{"zdr": true} {"zdr": false}' 'true'; do
+    _pr_rc=0
+    PI_API_KEY='!not-a-shell-command' PI_OPENROUTER_ROUTING="$_pr_bad" \
+        SWARM_MODEL=openrouter/z-ai/glm-5.4 \
+        agent_settings "$WORK/workspace" 2>/dev/null || _pr_rc=$?
+    assert_eq "routing other than one JSON object is refused: $_pr_bad" \
+        1 "$_pr_rc"
+done
+assert_eq "routing is forwarded as one line of JSON" \
+    $'-e\nPI_OPENROUTER_ROUTING={"zdr":true}' \
+    "$(PI_OPENROUTER_ROUTING=$'{\n  "zdr": true\n}' \
+        agent_docker_auth '' '' '' '' 2>/dev/null | head -n 2)"
+assert_eq "invalid routing is forwarded as invalid, not dropped" \
+    $'-e\nPI_OPENROUTER_ROUTING=invalid' \
+    "$(PI_OPENROUTER_ROUTING='nope' \
+        agent_docker_auth '' '' '' '' 2>/dev/null | head -n 2)"
 assert_eq "retries delegated to harness" false \
     "$(jq -r '.retry.enabled' "$PI_CODING_AGENT_DIR/settings.json")"
 assert_eq "cache warming disabled" off \
