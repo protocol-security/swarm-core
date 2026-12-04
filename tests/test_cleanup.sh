@@ -683,6 +683,22 @@ refused "a scan that reports work in a container layer" \
 assert_eq "  --discard-uncommitted does not get past it" "1" \
     "$(cleanup --discard-uncommitted)"
 rm -f "$F/xtamper-lunc"
+# A shallow clone nested in a volume: no bundle can carry its history,
+# so cleanup refuses it and names its path, rather than failing the scan.
+setup
+add_volume proj-agent-1-ws-00000001
+_shs="$TMPDIR/case/shallow-src"
+git init -q "$_shs"
+gitc -C "$_shs" commit -q --allow-empty -m one
+gitc -C "$_shs" commit -q --allow-empty -m two
+git clone -q --depth 1 "file://$_shs" \
+    "$F/voldir/proj-agent-1-ws-00000001/vendor/dep" 2>/dev/null
+refused "a nested shallow clone in a volume" "shallow vendor/dep/.git"
+assert_eq "  as what cleanup cannot keep" "1" \
+    "$(said "proj-agent-1-ws-00000001 holds what cleanup cannot keep")"
+assert_eq "  the scan itself does not fail" "0" "$(said "cannot scan")"
+assert_eq "  the volume stays" "1" \
+    "$(grep -cxF proj-agent-1-ws-00000001 "$F/volumes")"
 
 echo ""
 echo "=== 4. A run that stops half way, and the next one ==="

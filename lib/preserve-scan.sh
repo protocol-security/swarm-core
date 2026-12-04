@@ -59,8 +59,10 @@
 # repository, a git dir or repository whose path holds a newline, a
 # core.worktree outside, a mismatched worktree, a common dir elsewhere,
 # a special file among a git dir's own files, a partial clone; the scan
-# then stops there, with no bundle); 3 when the scan cannot
-# tell (message on stderr).  Compatible with Bash 3.2.
+# then stops there, with no bundle; and except after a shallow clone,
+# whose history no bundle can carry: the report and the object list are
+# complete, with no bundle); 3 when the scan cannot tell (message on
+# stderr).  Compatible with Bash 3.2.
 
 set -euo pipefail
 
@@ -2011,6 +2013,17 @@ done < "$TOPS"
 
 # ---- Bundle -------------------------------------------------------------
 
+# A shallow clone lacks the parents of its boundary commits, so git
+# bundle fails on its history: its block is the scan's answer, with no
+# bundle.  Every caller refuses a location whose report has a block
+# before it looks for a bundle.
+brc=0
+grep -q '^block shallow ' "$REPORT" || brc=$?
+case "$brc" in
+    0) exit 0 ;;
+    1) ;;
+    *) fail "cannot read the report" ;;
+esac
 make_bundle
 # The linked worktrees let through outside ROOT are published only now,
 # at the scan's normal end and with no block reported: a block or a

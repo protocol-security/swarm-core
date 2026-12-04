@@ -1748,8 +1748,8 @@ CLEANUP 'swarm cleanup' deletes this checkout's engagement: its
     - a workspace, the bare repo or a mirror holds work outside Git's history
       (uncommitted or ignored files, files too large to copy): commit or copy
       it out, or pass --discard-uncommitted, which drops exactly what it lists;
-    - a repository in a workspace is a partial clone (its history is not all
-      there, and cleanup never fetches);
+    - a repository in a workspace is a shallow or partial clone (its history
+      is not all there, and cleanup never fetches);
     - mirrors/ holds anything that is not a mirror, a remnant of one, or the
       manifest as a regular file;
     - target.git or target.git.removing is a link, is not a directory or is
