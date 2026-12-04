@@ -24,7 +24,7 @@ PREREQUISITES
     a driver.
 
 DRIVERS
-    claude-code (default), pi, codex-cli, gemini-cli.
+    claude-code (default), pi, codex-cli, antigravity-cli.
 
 SEE ALSO
     USAGE for configuration, commands, authentication and the control

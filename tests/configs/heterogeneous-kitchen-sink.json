@@ -20,32 +20,32 @@
     {
       "count": 1,
       "model": "gemini-2.5-pro",
-      "driver": "gemini-cli",
+      "driver": "antigravity-cli",
       "context": "slim",
       "tag": "gem-scan"
     },
     {
       "count": 1,
       "model": "gemini-3.1-pro-preview",
-      "driver": "gemini-cli",
+      "driver": "antigravity-cli",
       "tag": "gem-3.1"
     },
     {
       "count": 1,
       "model": "gemini-3.1-pro-preview-customtools",
-      "driver": "gemini-cli",
+      "driver": "antigravity-cli",
       "tag": "gem-ct"
     },
     {
       "count": 1,
       "model": "gemini-3-flash-preview",
-      "driver": "gemini-cli",
+      "driver": "antigravity-cli",
       "tag": "gem-flash"
     },
     {
       "count": 1,
       "model": "gemini-2.5-flash",
-      "driver": "gemini-cli",
+      "driver": "antigravity-cli",
       "tag": "gem-25f"
     },
     {

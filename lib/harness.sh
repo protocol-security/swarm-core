@@ -638,7 +638,7 @@ if [ ! -d "/workspace/.git" ]; then
     # Install git hooks that re-strip context after pulls/checkouts.
     # Without these, `git pull --rebase` restores the stripped files.
     # Claude Code respects context internally, but other drivers
-    # (Codex, Gemini) see the raw filesystem.
+    # (Codex, Antigravity) see the raw filesystem.
     if [ "$SWARM_CONTEXT" != "full" ]; then
         cat > .git/hooks/_strip_context <<CTXHOOK
 #!/bin/bash
@@ -833,7 +833,7 @@ while true; do
     [ "${api_ms:-0}" = "0" ] && api_ms="$_run_elapsed_ms"
 
     # Compute cost from token counts when the driver doesn't report
-    # it natively (e.g. Gemini CLI).  Pricing is $/M tokens, passed
+    # it natively (e.g. Antigravity CLI).  Pricing is $/M tokens, passed
     # via env vars from swarm (sourced from config "pricing" map).
     if [ -n "${SWARM_PRICE_INPUT:-}" ]; then
         cost=$(awk "BEGIN {printf \"%.6f\",

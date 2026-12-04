@@ -106,8 +106,8 @@ run_all_tests() {
     else
         local rt_test rt_start rt_elapsed rt_rc
         for rt_test in runtime_signal_trap.sh runtime_pi.sh \
-                runtime_retire.sh runtime_cleanup.sh runtime_target.sh \
-                runtime_mirrors.sh runtime_control.sh; do
+                runtime_antigravity.sh runtime_retire.sh runtime_cleanup.sh \
+                runtime_target.sh runtime_mirrors.sh runtime_control.sh; do
             rt_rc=0
             rt_start=$(date +%s)
             "$TESTS_DIR/$rt_test" || rt_rc=$?
