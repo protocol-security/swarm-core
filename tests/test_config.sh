@@ -815,7 +815,7 @@ cat > "$TMPDIR/driver.json" <<'EOF'
   "driver": "fake",
   "agents": [
     { "count": 1, "model": "claude-opus-4-6" },
-    { "count": 1, "model": "gemini-2.5-pro", "driver": "gemini-cli" },
+    { "count": 1, "model": "gemini-2.5-pro", "driver": "antigravity-cli" },
     { "count": 1, "model": "gpt-5.4", "driver": "codex-cli" }
   ]
 }
@@ -832,7 +832,7 @@ assert_eq "agent1 inherits top driver" "fake" "$d"
 assert_eq "agent1 model"               "claude-opus-4-6" "$m"
 
 IFS='|' read -r m u k e a c p t g d <<< "$(echo "$TSV" | sed -n '2p')"
-assert_eq "agent2 per-agent driver" "gemini-cli" "$d"
+assert_eq "agent2 per-agent driver" "antigravity-cli" "$d"
 assert_eq "agent2 model"            "gemini-2.5-pro" "$m"
 
 IFS='|' read -r m u k e a c p t g d <<< "$(echo "$TSV" | sed -n '3p')"
@@ -886,15 +886,15 @@ assert_eq "pp driver default" "claude-code" \
 
 # ============================================================
 echo ""
-echo "=== 23. Gemini-only config ==="
+echo "=== 23. Antigravity-only config ==="
 
-CFG="$TESTS_DIR/configs/gemini-only.json"
-assert_eq "gemini-only count" "2" "$(parse_num_agents "$CFG")"
-assert_eq "gemini-only driver" "gemini-cli" "$(jq -r '.driver // "claude-code"' "$CFG")"
-assert_eq "gemini-only model" "gemini-2.5-pro" "$(jq -r '.agents[0].model' "$CFG")"
+CFG="$TESTS_DIR/configs/antigravity-only.json"
+assert_eq "antigravity-only count" "2" "$(parse_num_agents "$CFG")"
+assert_eq "antigravity-only driver" "antigravity-cli" "$(jq -r '.driver // "claude-code"' "$CFG")"
+assert_eq "antigravity-only model" "gemini-2.5-pro" "$(jq -r '.agents[0].model' "$CFG")"
 # Agents inherit top-level driver.
 AGENT_DRV=$(jq -r '.driver as $dd | .agents[0] | (.driver // $dd // "claude-code")' "$CFG")
-assert_eq "gemini-only agent inherits driver" "gemini-cli" "$AGENT_DRV"
+assert_eq "antigravity-only agent inherits driver" "antigravity-cli" "$AGENT_DRV"
 
 # ============================================================
 echo ""
@@ -905,7 +905,7 @@ assert_eq "mixed-drivers count" "3" "$(parse_num_agents "$CFG")"
 DRV1=$(jq -r '.driver as $dd | .agents[0] | (.driver // $dd // "claude-code")' "$CFG")
 DRV2=$(jq -r '.driver as $dd | .agents[1] | (.driver // $dd // "claude-code")' "$CFG")
 assert_eq "mixed agent1 driver" "claude-code" "$DRV1"
-assert_eq "mixed agent2 driver" "gemini-cli"  "$DRV2"
+assert_eq "mixed agent2 driver" "antigravity-cli"  "$DRV2"
 assert_eq "mixed agent1 model" "claude-opus-4-6" "$(jq -r '.agents[0].model' "$CFG")"
 assert_eq "mixed agent2 model" "gemini-2.5-pro"  "$(jq -r '.agents[1].model' "$CFG")"
 
@@ -914,13 +914,13 @@ echo ""
 echo "=== 25. Driver-inheritance config ==="
 
 CFG="$TESTS_DIR/configs/driver-inheritance.json"
-assert_eq "inherit top driver" "gemini-cli" "$(jq -r '.driver // "claude-code"' "$CFG")"
+assert_eq "inherit top driver" "antigravity-cli" "$(jq -r '.driver // "claude-code"' "$CFG")"
 assert_eq "inherit count" "2" "$(parse_num_agents "$CFG")"
-# Both agents should inherit gemini-cli.
+# Both agents should inherit antigravity-cli.
 A1=$(jq -r '.driver as $dd | .agents[0] | (.driver // $dd // "claude-code")' "$CFG")
 A2=$(jq -r '.driver as $dd | .agents[1] | (.driver // $dd // "claude-code")' "$CFG")
-assert_eq "inherit agent1 driver" "gemini-cli" "$A1"
-assert_eq "inherit agent2 driver" "gemini-cli" "$A2"
+assert_eq "inherit agent1 driver" "antigravity-cli" "$A1"
+assert_eq "inherit agent2 driver" "antigravity-cli" "$A2"
 assert_eq "inherit agent1 model" "gemini-2.5-pro"   "$(jq -r '.agents[0].model' "$CFG")"
 assert_eq "inherit agent2 model" "gemini-2.5-flash"  "$(jq -r '.agents[1].model' "$CFG")"
 
@@ -931,7 +931,7 @@ echo "=== 26. Driver-post-process config ==="
 CFG="$TESTS_DIR/configs/driver-post-process.json"
 assert_eq "pp-cfg agent count" "2" "$(parse_num_agents "$CFG")"
 PP_DRV=$(jq -r '.post_process.driver // .driver // "claude-code"' "$CFG")
-assert_eq "pp driver gemini-cli" "gemini-cli" "$PP_DRV"
+assert_eq "pp driver antigravity-cli" "antigravity-cli" "$PP_DRV"
 assert_eq "pp model" "gemini-2.5-flash" "$(jq -r '.post_process.model' "$CFG")"
 
 # ============================================================
@@ -951,11 +951,11 @@ D5=$(echo "$DRVS" | sed -n '5p')
 D6=$(echo "$DRVS" | sed -n '6p')
 D7=$(echo "$DRVS" | sed -n '7p')
 assert_eq "hetero agent1 driver" "claude-code" "$D1"
-assert_eq "hetero agent2 driver" "gemini-cli"  "$D2"
-assert_eq "hetero agent3 driver" "gemini-cli"  "$D3"
-assert_eq "hetero agent4 driver" "gemini-cli"  "$D4"
-assert_eq "hetero agent5 driver" "gemini-cli"  "$D5"
-assert_eq "hetero agent6 driver" "gemini-cli"  "$D6"
+assert_eq "hetero agent2 driver" "antigravity-cli"  "$D2"
+assert_eq "hetero agent3 driver" "antigravity-cli"  "$D3"
+assert_eq "hetero agent4 driver" "antigravity-cli"  "$D4"
+assert_eq "hetero agent5 driver" "antigravity-cli"  "$D5"
+assert_eq "hetero agent6 driver" "antigravity-cli"  "$D6"
 assert_eq "hetero agent7 driver" "claude-code" "$D7"
 
 # Tags.

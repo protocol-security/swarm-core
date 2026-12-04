@@ -1,6 +1,6 @@
 {
   "prompt": "unused",
-  "driver": "gemini-cli",
+  "driver": "antigravity-cli",
   "agents": [
     {
       "count": 1,

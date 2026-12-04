@@ -964,28 +964,28 @@ assert_eq "single driver default" "claude-code" \
 # Mixed drivers.
 : > "$TMPDIR/agents_mixed.cfg"
 printf 'claude-opus-4-6|||||||||claude-code\n' >> "$TMPDIR/agents_mixed.cfg"
-printf 'gemini-2.5-pro|||||||||gemini-cli\n' >> "$TMPDIR/agents_mixed.cfg"
-assert_eq "mixed drivers" "claude-code,gemini-cli" \
+printf 'gemini-2.5-pro|||||||||antigravity-cli\n' >> "$TMPDIR/agents_mixed.cfg"
+assert_eq "mixed drivers" "claude-code,antigravity-cli" \
     "$(derive_swarm_agents "$TMPDIR/agents_mixed.cfg")"
 
 # Deduplication — multiple agents with same driver.
 : > "$TMPDIR/agents_dedup.cfg"
-printf 'gemini-2.5-pro|||||||||gemini-cli\n' >> "$TMPDIR/agents_dedup.cfg"
-printf 'gemini-3-flash|||||||||gemini-cli\n' >> "$TMPDIR/agents_dedup.cfg"
-assert_eq "dedup same driver" "gemini-cli" \
+printf 'gemini-2.5-pro|||||||||antigravity-cli\n' >> "$TMPDIR/agents_dedup.cfg"
+printf 'gemini-3-flash|||||||||antigravity-cli\n' >> "$TMPDIR/agents_dedup.cfg"
+assert_eq "dedup same driver" "antigravity-cli" \
     "$(derive_swarm_agents "$TMPDIR/agents_dedup.cfg")"
 
 # Post-process adds a new driver.
 : > "$TMPDIR/agents_pp.cfg"
-printf 'gemini-2.5-pro|||||||||gemini-cli\n' >> "$TMPDIR/agents_pp.cfg"
+printf 'gemini-2.5-pro|||||||||antigravity-cli\n' >> "$TMPDIR/agents_pp.cfg"
 cat > "$TMPDIR/pp_driver.json" <<'EOF'
 {
   "prompt": "p.md",
-  "agents": [{ "count": 1, "model": "gemini-2.5-pro", "driver": "gemini-cli" }],
+  "agents": [{ "count": 1, "model": "gemini-2.5-pro", "driver": "antigravity-cli" }],
   "post_process": { "prompt": "r.md", "driver": "claude-code" }
 }
 EOF
-assert_eq "pp adds driver" "gemini-cli,claude-code" \
+assert_eq "pp adds driver" "antigravity-cli,claude-code" \
     "$(derive_swarm_agents "$TMPDIR/agents_pp.cfg" "$TMPDIR/pp_driver.json")"
 
 # Post-process driver already present — no duplicate.
@@ -1005,14 +1005,14 @@ assert_eq "pp same driver no dup" "claude-code" \
 cat > "$TMPDIR/pp_inherit.json" <<'EOF'
 {
   "prompt": "p.md",
-  "driver": "gemini-cli",
+  "driver": "antigravity-cli",
   "agents": [{ "count": 1, "model": "gemini-2.5-pro" }],
   "post_process": { "prompt": "r.md" }
 }
 EOF
 : > "$TMPDIR/agents_pp_inh.cfg"
-printf 'gemini-2.5-pro|||||||||gemini-cli\n' >> "$TMPDIR/agents_pp_inh.cfg"
-assert_eq "pp inherits top driver" "gemini-cli" \
+printf 'gemini-2.5-pro|||||||||antigravity-cli\n' >> "$TMPDIR/agents_pp_inh.cfg"
+assert_eq "pp inherits top driver" "antigravity-cli" \
     "$(derive_swarm_agents "$TMPDIR/agents_pp_inh.cfg" "$TMPDIR/pp_inherit.json")"
 
 # ============================================================
@@ -1049,7 +1049,7 @@ assert_eq "minimax-m2.7 pricing" "0.3 1.2 0.06" \
 
 # Config without pricing section — returns empty.
 assert_eq "no pricing section" "" \
-    "$(extract_pricing "$TESTS_DIR/configs/gemini-only.json" "gemini-2.5-pro")"
+    "$(extract_pricing "$TESTS_DIR/configs/antigravity-only.json" "gemini-2.5-pro")"
 
 # ============================================================
 echo ""
@@ -2044,13 +2044,13 @@ assert_eq "mixed drivers (group order preserved)" \
 
 cat > "$TMPDIR/csa_dedup.json" <<'EOF'
 { "prompt": "p.md",
-  "driver": "gemini-cli",
+  "driver": "antigravity-cli",
   "agents": [
     { "count": 1, "model": "gemini-2.5-pro" },
     { "count": 1, "model": "gemini-3-flash" }
   ] }
 EOF
-assert_eq "dedup same driver across groups" "gemini-cli" \
+assert_eq "dedup same driver across groups" "antigravity-cli" \
     "$(compute_swarm_agents "$TMPDIR/csa_dedup.json")"
 
 # Exact scenario from the PR description: codex agents with a
@@ -2078,11 +2078,11 @@ assert_eq "pp default driver matches agents -> no dup" "claude-code" \
 
 cat > "$TMPDIR/csa_pp_inherit.json" <<'EOF'
 { "prompt": "p.md",
-  "driver": "gemini-cli",
+  "driver": "antigravity-cli",
   "agents": [{ "count": 1, "model": "gemini-2.5-pro" }],
   "post_process": { "prompt": "r.md" } }
 EOF
-assert_eq "pp inherits top-level driver -> single" "gemini-cli" \
+assert_eq "pp inherits top-level driver -> single" "antigravity-cli" \
     "$(compute_swarm_agents "$TMPDIR/csa_pp_inherit.json")"
 
 cat > "$TMPDIR/csa_empty_group_drv.json" <<'EOF'

@@ -101,9 +101,9 @@ HAS_TAGS=true
 
 short_driver() {
     case "${1:-}" in
-        claude-code) printf 'claude' ;;
-        gemini-cli)  printf 'gemini' ;;
-        codex-cli)   printf 'codex'  ;;
+        claude-code)     printf 'claude' ;;
+        antigravity-cli) printf 'agy'    ;;
+        codex-cli)       printf 'codex'  ;;
         *)           printf '%s' "${1:-}" ;;
     esac
 }
@@ -290,7 +290,7 @@ echo ""
 echo "=== 4. short_driver ==="
 
 assert_eq "claude-code → claude" "claude" "$(short_driver claude-code)"
-assert_eq "gemini-cli → gemini"  "gemini" "$(short_driver gemini-cli)"
+assert_eq "antigravity-cli → agy"  "agy"    "$(short_driver antigravity-cli)"
 assert_eq "codex-cli → codex"    "codex"  "$(short_driver codex-cli)"
 assert_eq "fake passthrough"     "fake"   "$(short_driver fake)"
 assert_eq "unknown passthrough"  "foo"    "$(short_driver foo)"
@@ -442,7 +442,7 @@ cat > "$TMPDIR/pp_pending.json" <<'EOF'
     "prompt": "review.md",
     "model": "gemini-2.5-pro",
     "effort": "high",
-    "driver": "gemini-cli",
+    "driver": "antigravity-cli",
     "auth": "oauth",
     "tag": "triage"
   }
@@ -454,7 +454,7 @@ IFS='|' read -r pp_prompt pp_model pp_effort pp_driver pp_auth pp_tag \
 assert_eq "pp pending configured by prompt" "review.md" "$pp_prompt"
 assert_eq "pp pending model" "gemini-2.5-pro" "$pp_model"
 assert_eq "pp pending effort" "high" "$pp_effort"
-assert_eq "pp pending driver" "gemini-cli" "$pp_driver"
+assert_eq "pp pending driver" "antigravity-cli" "$pp_driver"
 assert_eq "pp pending auth" "oauth" "$pp_auth"
 assert_eq "pp pending tag" "triage" "$pp_tag"
 
@@ -602,7 +602,7 @@ cat > "$TMPDIR/mixed_explicit.json" <<'EOF'
   "prompt": "p.md",
   "agents": [
     { "count": 1, "model": "claude-opus-4-6" },
-    { "count": 1, "model": "gemini-2.5-pro", "driver": "gemini-cli" }
+    { "count": 1, "model": "gemini-2.5-pro", "driver": "antigravity-cli" }
   ]
 }
 EOF
@@ -611,7 +611,7 @@ assert_eq "mixed explicit → 2 drivers" "2" "$(detect_multi_drivers "$TMPDIR/mi
 cat > "$TMPDIR/inherit_top.json" <<'EOF'
 {
   "prompt": "p.md",
-  "driver": "gemini-cli",
+  "driver": "antigravity-cli",
   "agents": [
     { "count": 1, "model": "gemini-2.5-pro" },
     { "count": 1, "model": "gemini-3-flash-preview" }
@@ -623,7 +623,7 @@ assert_eq "inherit top-level → 1 driver" "1" "$(detect_multi_drivers "$TMPDIR/
 cat > "$TMPDIR/override_top.json" <<'EOF'
 {
   "prompt": "p.md",
-  "driver": "gemini-cli",
+  "driver": "antigravity-cli",
   "agents": [
     { "count": 1, "model": "gemini-2.5-pro" },
     { "count": 1, "model": "claude-opus-4-6", "driver": "claude-code" }
@@ -636,8 +636,8 @@ cat > "$TMPDIR/all_gemini_explicit.json" <<'EOF'
 {
   "prompt": "p.md",
   "agents": [
-    { "count": 1, "model": "gemini-2.5-pro", "driver": "gemini-cli" },
-    { "count": 1, "model": "gemini-3-flash-preview", "driver": "gemini-cli" }
+    { "count": 1, "model": "gemini-2.5-pro", "driver": "antigravity-cli" },
+    { "count": 1, "model": "gemini-3-flash-preview", "driver": "antigravity-cli" }
   ]
 }
 EOF

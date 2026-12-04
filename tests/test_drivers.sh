@@ -189,7 +189,7 @@ cat > "$TMPDIR/driver_cfg.json" <<'EOF'
   "driver": "fake",
   "agents": [
     { "count": 1, "model": "claude-opus-4-6" },
-    { "count": 1, "model": "gemini-2.5-pro", "driver": "gemini-cli" }
+    { "count": 1, "model": "gemini-2.5-pro", "driver": "antigravity-cli" }
   ]
 }
 EOF
@@ -204,7 +204,7 @@ AGENTS=$(jq -r '.driver as $dd | .agents[] |
 LINE1=$(echo "$AGENTS" | sed -n '1p')
 LINE2=$(echo "$AGENTS" | sed -n '2p')
 assert_eq "agent1 inherits top driver" "fake"       "$LINE1"
-assert_eq "agent2 per-agent driver"    "gemini-cli"  "$LINE2"
+assert_eq "agent2 per-agent driver"    "antigravity-cli"  "$LINE2"
 
 # No driver field defaults to claude-code.
 echo '{"prompt":"p.md","agents":[{"count":1,"model":"m"}]}' > "$TMPDIR/no_driver.json"
@@ -406,9 +406,9 @@ for fn in "${_required_fns[@]}"; do
         "$(type -t "$fn" &>/dev/null && echo true || echo false)"
 done
 
-source "$DRIVERS_DIR/gemini-cli.sh"
+source "$DRIVERS_DIR/antigravity-cli.sh"
 for fn in "${_required_fns[@]}"; do
-    assert_eq "gemini has $fn" "true" \
+    assert_eq "antigravity has $fn" "true" \
         "$(type -t "$fn" &>/dev/null && echo true || echo false)"
 done
 
@@ -420,118 +420,113 @@ done
 
 # ============================================================
 echo ""
-echo "=== 17. Gemini CLI driver — role interface ==="
+echo "=== 17. Antigravity CLI driver — role interface ==="
 
-assert_eq "gemini-cli driver exists" "true" \
-    "$([ -f "$DRIVERS_DIR/gemini-cli.sh" ] && echo true || echo false)"
+assert_eq "antigravity-cli driver exists" "true" \
+    "$([ -f "$DRIVERS_DIR/antigravity-cli.sh" ] && echo true || echo false)"
 
-source "$DRIVERS_DIR/gemini-cli.sh"
+source "$DRIVERS_DIR/antigravity-cli.sh"
 
-assert_eq "gemini-cli name"    "Gemini CLI"     "$(agent_name)"
-assert_eq "gemini-cli cmd"     "gemini"         "$(agent_cmd)"
-assert_eq "gemini-cli default" "gemini-2.5-pro" "$(agent_default_model)"
+assert_eq "antigravity-cli name"    "Antigravity CLI" "$(agent_name)"
+assert_eq "antigravity-cli cmd"     "agy"             "$(agent_cmd)"
+assert_eq "antigravity-cli default" "gemini-2.5-pro"  "$(agent_default_model)"
 
-GEM_JQ=$(agent_activity_jq)
-assert_not_empty "gemini-cli jq filter" "$GEM_JQ"
-assert_contains "gemini-cli jq has tool_use" "tool_use" "$GEM_JQ"
-assert_contains "gemini-cli jq has run_shell_command" "run_shell_command" "$GEM_JQ"
-assert_contains "gemini-cli jq has thought" "thought" "$GEM_JQ"
+AGY_JQ=$(agent_activity_jq)
+assert_not_empty "antigravity-cli jq filter" "$AGY_JQ"
+assert_contains "antigravity-cli jq has step_update" "step_update" "$AGY_JQ"
+assert_contains "antigravity-cli jq has run_command" "run_command" "$AGY_JQ"
+assert_contains "antigravity-cli jq has thought" "thought" "$AGY_JQ"
 
-GEM_INSTALL=$(agent_install_cmd)
-assert_contains "gemini-cli install has npm" "npm" "$GEM_INSTALL"
-assert_contains "gemini-cli install has @google/gemini-cli" "@google/gemini-cli" "$GEM_INSTALL"
-
-# ============================================================
-echo ""
-echo "=== 18. Gemini CLI driver — agent_settings ==="
-
-GWORK="$TMPDIR/gem-workspace"
-mkdir -p "$GWORK"
-agent_settings "$GWORK"
-
-assert_eq "gemini settings file created" "true" \
-    "$([ -f "$GWORK/.gemini/settings.json" ] && echo true || echo false)"
-assert_eq "gemini settings valid JSON" "true" \
-    "$(jq empty "$GWORK/.gemini/settings.json" 2>/dev/null && echo true || echo false)"
+AGY_INSTALL=$(agent_install_cmd)
+assert_contains "antigravity-cli install has curl" "curl" "$AGY_INSTALL"
+assert_contains "antigravity-cli install has antigravity.google" \
+    "antigravity.google/cli/install.sh" "$AGY_INSTALL"
 
 # ============================================================
 echo ""
-echo "=== 19. Gemini CLI driver — agent_extract_stats ==="
+echo "=== 18. Antigravity CLI driver — agent_settings ==="
 
-cat > "$TMPDIR/gemini-session.jsonl" <<'EOF'
-{"type":"init","model":"gemini-2.5-pro","tools":["shell","read_file","write_file"]}
-{"type":"tool_call","name":"shell","input":"ls -la"}
-{"type":"result","stats":{"input_tokens":800,"output_tokens":200,"cached":5000,"duration_ms":12000,"tool_calls":4}}
+AWORK="$TMPDIR/agy-workspace"
+AHOME="$TMPDIR/agy-home"
+mkdir -p "$AWORK" "$AHOME"
+HOME="$AHOME" agent_settings "$AWORK"
+
+assert_eq "antigravity settings file created" "true" \
+    "$([ -f "$AHOME/.gemini/antigravity-cli/settings.json" ] && echo true || echo false)"
+assert_eq "antigravity settings valid JSON" "true" \
+    "$(jq empty "$AHOME/.gemini/antigravity-cli/settings.json" 2>/dev/null && echo true || echo false)"
+assert_eq "antigravity settings modelProvider" "gemini" \
+    "$(jq -r '.modelProvider' "$AHOME/.gemini/antigravity-cli/settings.json")"
+
+# ============================================================
+echo ""
+echo "=== 19. Antigravity CLI driver — agent_extract_stats ==="
+
+cat > "$TMPDIR/agy-session.jsonl" <<'EOF'
+{"event":"init","conversation_id":"c1","init":{"cwd":"/workspace","tools":["run_command","read_file"],"permission_mode":"always-proceed"}}
+{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -la"}}}}
+{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Done.","duration_seconds":12.5,"num_turns":4,"usage":{"input_tokens":800,"output_tokens":200,"thinking_tokens":100,"cache_read_tokens":5000,"total_tokens":1000}}}
 EOF
 
-GSTATS=$(agent_extract_stats "$TMPDIR/gemini-session.jsonl")
-IFS=$'\t' read -r g_cost g_in g_out g_cache_rd g_cache_cr g_dur g_api_ms g_turns <<< "$GSTATS"
+ASTATS=$(agent_extract_stats "$TMPDIR/agy-session.jsonl")
+IFS=$'\t' read -r a_cost a_in a_out a_cache_rd a_cache_cr a_dur a_api_ms a_turns <<< "$ASTATS"
 
-assert_eq "gemini cost is 0 (not tracked)" "0"     "$g_cost"
-assert_eq "gemini tok_in"                  "800"   "$g_in"
-assert_eq "gemini tok_out"                 "200"   "$g_out"
-assert_eq "gemini cached"                  "5000"  "$g_cache_rd"
-assert_eq "gemini cache_cr"                "0"     "$g_cache_cr"
-assert_eq "gemini duration"                "12000" "$g_dur"
-assert_eq "gemini turns = tool_calls"      "4"     "$g_turns"
+assert_eq "antigravity cost is 0 (not tracked)" "0"     "$a_cost"
+assert_eq "antigravity tok_in"                  "800"   "$a_in"
+assert_eq "antigravity tok_out"                 "200"   "$a_out"
+assert_eq "antigravity cached"                  "5000"  "$a_cache_rd"
+assert_eq "antigravity cache_cr"                "0"     "$a_cache_cr"
+assert_eq "antigravity duration ms"             "12500" "$a_dur"
+assert_eq "antigravity turns"                   "4"     "$a_turns"
 
 # Empty result: all zeroes.
-: > "$TMPDIR/gemini-empty.jsonl"
-GSTATS_EMPTY=$(agent_extract_stats "$TMPDIR/gemini-empty.jsonl")
-IFS=$'\t' read -r g_cost g_in g_out g_cache_rd g_cache_cr g_dur g_api_ms g_turns <<< "$GSTATS_EMPTY"
-assert_eq "gemini empty cost"  "0" "$g_cost"
-assert_eq "gemini empty turns" "0" "$g_turns"
+: > "$TMPDIR/agy-empty.jsonl"
+ASTATS_EMPTY=$(agent_extract_stats "$TMPDIR/agy-empty.jsonl")
+IFS=$'\t' read -r a_cost a_in a_out a_cache_rd a_cache_cr a_dur a_api_ms a_turns <<< "$ASTATS_EMPTY"
+assert_eq "antigravity empty cost"  "0" "$a_cost"
+assert_eq "antigravity empty turns" "0" "$a_turns"
 
 # ============================================================
 echo ""
-echo "=== 20. Gemini CLI driver — agent_detect_fatal ==="
+echo "=== 20. Antigravity CLI driver — agent_detect_fatal ==="
 
-cat > "$TMPDIR/gemini-fatal.jsonl" <<'EOF'
-{"type":"error","message":"API key invalid","severity":"fatal"}
+cat > "$TMPDIR/agy-fatal.jsonl" <<'EOF'
+{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"API key invalid","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0}}}
 EOF
-GFATAL=$(agent_detect_fatal "$TMPDIR/gemini-fatal.jsonl" 1)
-assert_not_empty "gemini fatal detected" "$GFATAL"
-assert_contains "gemini fatal message" "API key invalid" "$GFATAL"
+AFATAL=$(agent_detect_fatal "$TMPDIR/agy-fatal.jsonl" 1)
+assert_not_empty "antigravity fatal detected" "$AFATAL"
+assert_contains "antigravity fatal message" "API key invalid" "$AFATAL"
 
-cat > "$TMPDIR/gemini-clean.jsonl" <<'EOF'
-{"type":"result","stats":{"input_tokens":100,"output_tokens":50,"cached":0,"duration_ms":5000,"tool_calls":2}}
+cat > "$TMPDIR/agy-clean.jsonl" <<'EOF'
+{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Done.","duration_seconds":5.0,"num_turns":2,"usage":{"input_tokens":100,"output_tokens":50,"cache_read_tokens":0,"total_tokens":150}}}
 EOF
-GCLEAN=$(agent_detect_fatal "$TMPDIR/gemini-clean.jsonl" 0)
-assert_eq "gemini clean not flagged" "" "$GCLEAN"
+ACLEAN=$(agent_detect_fatal "$TMPDIR/agy-clean.jsonl" 0)
+assert_eq "antigravity clean not flagged" "" "$ACLEAN"
 
-# Quota exhaustion: result event with status:"error" (not a separate error event).
-cat > "$TMPDIR/gemini-quota.jsonl" <<'EOF'
-{"type":"init","timestamp":"2026-03-18T09:51:40.322Z","session_id":"test","model":"gemini-3.1-pro-preview"}
-{"type":"result","timestamp":"2026-03-18T09:51:40.600Z","status":"error","error":{"type":"Error","message":"[API Error: You have exhausted your daily quota on this model.]"},"stats":{"total_tokens":0,"input_tokens":0,"output_tokens":0,"cached":0,"input":0,"duration_ms":0,"tool_calls":0}}
+# Quota exhaustion: result event with status:"ERROR".
+cat > "$TMPDIR/agy-quota.jsonl" <<'EOF'
+{"event":"init","conversation_id":"test","init":{"cwd":"/workspace","tools":[]}}
+{"event":"result","result":{"conversation_id":"test","status":"ERROR","response":"","error":"You have exhausted your daily quota on this model.","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"total_tokens":0}}}
 EOF
-GQUOTA=$(agent_detect_fatal "$TMPDIR/gemini-quota.jsonl" 1)
-assert_not_empty "gemini quota error detected" "$GQUOTA"
-assert_contains "gemini quota message" "quota" "$GQUOTA"
+AQUOTA=$(agent_detect_fatal "$TMPDIR/agy-quota.jsonl" 1)
+assert_not_empty "antigravity quota error detected" "$AQUOTA"
+assert_contains "antigravity quota message" "quota" "$AQUOTA"
 
 # Quota with retry delay in stderr.
-cat > "$TMPDIR/gemini-quota.jsonl.err" <<'EOF'
+cat > "$TMPDIR/agy-quota.jsonl.err" <<'EOF'
 TerminalQuotaError: You have exhausted your daily quota on this model.
 Please retry in 14h8m19.430128398s.
 EOF
-GQUOTA_RETRY=$(agent_detect_fatal "$TMPDIR/gemini-quota.jsonl" 1)
-assert_contains "gemini quota has retry" "retry in 14h8m19" "$GQUOTA_RETRY"
+AQUOTA_RETRY=$(agent_detect_fatal "$TMPDIR/agy-quota.jsonl" 1)
+assert_contains "antigravity quota has retry" "retry in 14h8m19" "$AQUOTA_RETRY"
 
-# Auth error via result status (no .err file with retry).
-cat > "$TMPDIR/gemini-auth-err.jsonl" <<'EOF'
-{"type":"result","status":"error","error":{"type":"Error","message":"[API Error: Invalid API key]"},"stats":{"total_tokens":0,"input_tokens":0,"output_tokens":0}}
+# Tool-level errors (step_update with tool_info.error) must NOT be treated as fatal.
+cat > "$TMPDIR/agy-tool-err.jsonl" <<'EOF'
+{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/workspace/missing"},"error":{"type":"file_not_found","message":"File not found"}}}}
+{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Done.","duration_seconds":4.5,"num_turns":3,"usage":{"input_tokens":4924,"output_tokens":135,"cache_read_tokens":0,"total_tokens":5059}}}
 EOF
-GAUTH=$(agent_detect_fatal "$TMPDIR/gemini-auth-err.jsonl" 1)
-assert_not_empty "gemini auth error detected" "$GAUTH"
-assert_contains "gemini auth message" "Invalid API key" "$GAUTH"
-
-# Tool-level errors (tool_result with status:"error") must NOT be treated as fatal.
-cat > "$TMPDIR/gemini-tool-err.jsonl" <<'EOF'
-{"type":"tool_result","timestamp":"2026-03-18T12:27:29.716Z","tool_id":"hp3irmrr","status":"error","output":"File not found.","error":{"type":"file_not_found","message":"File not found: /workspace/targets/Foo/Bar.cs"}}
-{"type":"tool_result","timestamp":"2026-03-18T12:57:09.792Z","tool_id":"8m6f5t7c","status":"error","output":"Error: Failed to edit","error":{"type":"edit_no_occurrence_found","message":"Failed to edit"}}
-{"type":"result","timestamp":"2026-03-18T13:21:18.397Z","status":"success","stats":{"total_tokens":4953705,"input_tokens":4924523,"output_tokens":13596,"cached":0,"input":0,"duration_ms":4054153,"tool_calls":95}}
-EOF
-GTOOL=$(agent_detect_fatal "$TMPDIR/gemini-tool-err.jsonl" 0)
-assert_eq "tool_result errors not fatal" "" "$GTOOL"
+ATOOL=$(agent_detect_fatal "$TMPDIR/agy-tool-err.jsonl" 0)
+assert_eq "antigravity tool errors not fatal" "" "$ATOOL"
 
 # ============================================================
 echo ""
@@ -543,8 +538,8 @@ assert_eq "cc default model" "claude-opus-4-6" "$(agent_default_model)"
 source "$DRIVERS_DIR/fake.sh"
 assert_eq "fake default model" "fake-model" "$(agent_default_model)"
 
-source "$DRIVERS_DIR/gemini-cli.sh"
-assert_eq "gemini default model" "gemini-2.5-pro" "$(agent_default_model)"
+source "$DRIVERS_DIR/antigravity-cli.sh"
+assert_eq "antigravity default model" "gemini-2.5-pro" "$(agent_default_model)"
 
 source "$DRIVERS_DIR/codex-cli.sh"
 assert_eq "codex default model" "gpt-5.4" "$(agent_default_model)"
@@ -582,14 +577,21 @@ assert_contains "cc auth token label" "SWARM_AUTH_MODE=token" "$AUTH_OUT"
 
 # ============================================================
 echo ""
-echo "=== 23. agent_docker_auth — Gemini CLI driver ==="
+echo "=== 23. agent_docker_auth — Antigravity CLI driver ==="
 
-source "$DRIVERS_DIR/gemini-cli.sh"
+source "$DRIVERS_DIR/antigravity-cli.sh"
 
 # Native key.
-AUTH_OUT=$(GEMINI_API_KEY="gkey-123" agent_docker_auth "" "" "" "")
-assert_contains "gemini auth native key" "GEMINI_API_KEY=gkey-123" "$AUTH_OUT"
-assert_contains "gemini auth native label" "SWARM_AUTH_MODE=key" "$AUTH_OUT"
+AUTH_OUT=$(GEMINI_API_KEY="gkey-123" GOOGLE_GEMINI_BASE_URL="" \
+    agent_docker_auth "" "" "" "")
+assert_contains "antigravity auth native key" "GEMINI_API_KEY=gkey-123" "$AUTH_OUT"
+assert_contains "antigravity auth native label" "SWARM_AUTH_MODE=key" "$AUTH_OUT"
+
+# Custom base_url.
+AUTH_OUT=$(GEMINI_API_KEY="gkey-123" \
+    agent_docker_auth "" "" "" "https://gemini-proxy.example.com")
+assert_contains "antigravity auth base_url" \
+    "GOOGLE_GEMINI_BASE_URL=https://gemini-proxy.example.com" "$AUTH_OUT"
 
 # ============================================================
 echo ""
@@ -602,111 +604,123 @@ assert_contains "fake auth has empty SWARM_AUTH_MODE" "SWARM_AUTH_MODE=" "$AUTH_
 
 # ============================================================
 echo ""
-echo "=== 25. agent_docker_env — Gemini CLI driver ==="
+echo "=== 25. agent_docker_env — Antigravity CLI driver ==="
 
-source "$DRIVERS_DIR/gemini-cli.sh"
+source "$DRIVERS_DIR/antigravity-cli.sh"
 
-GEM_ENV=$(agent_docker_env "high")
-assert_eq "gemini docker_env is no-op" "" "$GEM_ENV"
-
-# ============================================================
-echo ""
-echo "=== 26. Gemini CLI — activity jq filter via file boundary ==="
-
-source "$DRIVERS_DIR/gemini-cli.sh"
-agent_activity_jq > "$TMPDIR/gemini.jq"
-
-GEMINI_INPUT='{"type":"tool_use","tool_name":"run_shell_command","tool_id":"abc","parameters":{"command":"ls -la"}}'
-GEM_ACT_OUT=$(echo "$GEMINI_INPUT" | \
-    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/gemini.jq" \
-    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
-assert_contains "gemini jq via file boundary" "Shell:" "$GEM_ACT_OUT"
-
-GEMINI_READ='{"type":"tool_use","tool_name":"read_file","tool_id":"xyz","parameters":{"file_path":"src/main.cs"}}'
-GEM_READ_OUT=$(echo "$GEMINI_READ" | \
-    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/gemini.jq" \
-    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
-assert_contains "gemini jq read_file" "Read " "$GEM_READ_OUT"
-assert_contains "gemini jq read_file path" "src/main.cs" "$GEM_READ_OUT"
-
-GEMINI_GREP='{"type":"tool_use","tool_name":"grep_search","tool_id":"g1","parameters":{"pattern":"async void"}}'
-GEM_GREP_OUT=$(echo "$GEMINI_GREP" | \
-    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/gemini.jq" \
-    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
-assert_contains "gemini jq grep_search" "Grep " "$GEM_GREP_OUT"
-
-GEMINI_WRITE='{"type":"tool_use","tool_name":"write_file","tool_id":"w1","parameters":{"file_path":"out.cs"}}'
-GEM_WRITE_OUT=$(echo "$GEMINI_WRITE" | \
-    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/gemini.jq" \
-    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
-assert_contains "gemini jq write_file" "Write " "$GEM_WRITE_OUT"
-assert_contains "gemini jq write_file path" "out.cs" "$GEM_WRITE_OUT"
-
-GEMINI_EDIT='{"type":"tool_use","tool_name":"edit_file","tool_id":"e1","parameters":{"file_path":"src/lib.cs"}}'
-GEM_EDIT_OUT=$(echo "$GEMINI_EDIT" | \
-    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/gemini.jq" \
-    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
-assert_contains "gemini jq edit_file" "Edit " "$GEM_EDIT_OUT"
-
-GEMINI_LIST='{"type":"tool_use","tool_name":"list_directory","tool_id":"l1","parameters":{"dir_path":"src/"}}'
-GEM_LIST_OUT=$(echo "$GEMINI_LIST" | \
-    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/gemini.jq" \
-    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
-assert_contains "gemini jq list_directory" "List " "$GEM_LIST_OUT"
-
-GEMINI_UNKNOWN='{"type":"tool_use","tool_name":"some_custom_tool","tool_id":"u1","parameters":{}}'
-GEM_UNK_OUT=$(echo "$GEMINI_UNKNOWN" | \
-    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/gemini.jq" \
-    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
-assert_contains "gemini jq unknown tool" "some_custom_tool" "$GEM_UNK_OUT"
-
-# Gemini CLI thought event via file boundary.
-GEMINI_THINK='{"type":"thought","content":"Reviewing the build configuration."}'
-GEM_THINK_OUT=$(echo "$GEMINI_THINK" | \
-    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/gemini.jq" \
-    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
-assert_contains "gemini jq thought event" "Think:" "$GEM_THINK_OUT"
-assert_contains "gemini jq thought content" "Reviewing the build" "$GEM_THINK_OUT"
+AGY_ENV=$(agent_docker_env "high")
+assert_contains "antigravity docker_env forwards effort" \
+    "ANTIGRAVITY_EFFORT=high" "$AGY_ENV"
+AGY_ENV_EMPTY=$(agent_docker_env "")
+assert_eq "antigravity docker_env empty effort" "" "$AGY_ENV_EMPTY"
 
 # ============================================================
 echo ""
-echo "=== 27. Gemini CLI — agent_extract_stats with real production output ==="
+echo "=== 26. Antigravity CLI — activity jq filter via file boundary ==="
 
-source "$DRIVERS_DIR/gemini-cli.sh"
+source "$DRIVERS_DIR/antigravity-cli.sh"
+agent_activity_jq > "$TMPDIR/antigravity.jq"
 
-cat > "$TMPDIR/gemini-real.jsonl" <<'EOF'
-{"type":"init","timestamp":"2026-03-18T08:56:37.918Z","session_id":"f169e2f8","model":"gemini-3.1-pro-preview-customtools"}
-{"type":"tool_use","timestamp":"2026-03-18T08:56:44.708Z","tool_name":"read_file","tool_id":"cm9i42ry","parameters":{"file_path":"README.md"}}
-{"type":"tool_result","timestamp":"2026-03-18T08:56:45.388Z","tool_id":"cm9i42ry","status":"success","output":""}
-{"type":"result","timestamp":"2026-03-18T09:06:35.031Z","status":"success","stats":{"total_tokens":5395341,"input_tokens":5356301,"output_tokens":5498,"cached":4713012,"input":643289,"duration_ms":597113,"tool_calls":92,"models":{"gemini-3.1-pro-preview-customtools":{"total_tokens":5362869,"input_tokens":5325058,"output_tokens":5261,"cached":4713012,"input":612046},"gemini-3-flash-preview":{"total_tokens":32472,"input_tokens":31243,"output_tokens":237,"cached":0,"input":31243}}}}
+AGY_INPUT='{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -la"}}}}'
+AGY_ACT_OUT=$(echo "$AGY_INPUT" | \
+    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/antigravity.jq" \
+    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
+assert_contains "antigravity jq via file boundary" "Shell:" "$AGY_ACT_OUT"
+
+# ACTIVE state is skipped so tool lines are not duplicated.
+AGY_ACTIVE='{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -la"}}}}'
+AGY_ACTIVE_OUT=$(echo "$AGY_ACTIVE" | \
+    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/antigravity.jq" \
+    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
+assert_eq "antigravity jq skips ACTIVE tool" "" "$AGY_ACTIVE_OUT"
+
+AGY_READ='{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"src/main.cs"}}}}'
+AGY_READ_OUT=$(echo "$AGY_READ" | \
+    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/antigravity.jq" \
+    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
+assert_contains "antigravity jq read_file" "Read " "$AGY_READ_OUT"
+assert_contains "antigravity jq read_file path" "src/main.cs" "$AGY_READ_OUT"
+
+AGY_GREP='{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"grep_search","tool_info":{"name":"grep_search","parameters":{"Query":"async void"}}}}'
+AGY_GREP_OUT=$(echo "$AGY_GREP" | \
+    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/antigravity.jq" \
+    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
+assert_contains "antigravity jq grep_search" "Grep " "$AGY_GREP_OUT"
+
+AGY_WRITE='{"event":"step_update","step_update":{"conversation_id":"c1","step_index":4,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"out.cs"}}}}'
+AGY_WRITE_OUT=$(echo "$AGY_WRITE" | \
+    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/antigravity.jq" \
+    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
+assert_contains "antigravity jq write_file" "Write " "$AGY_WRITE_OUT"
+assert_contains "antigravity jq write_file path" "out.cs" "$AGY_WRITE_OUT"
+
+AGY_EDIT='{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"src/lib.cs"}}}}'
+AGY_EDIT_OUT=$(echo "$AGY_EDIT" | \
+    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/antigravity.jq" \
+    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
+assert_contains "antigravity jq edit_file" "Edit " "$AGY_EDIT_OUT"
+
+AGY_LIST='{"event":"step_update","step_update":{"conversation_id":"c1","step_index":6,"state":"DONE","step_type":"tool","tool_name":"list_dir","tool_info":{"name":"list_dir","parameters":{"DirectoryPath":"src/"}}}}'
+AGY_LIST_OUT=$(echo "$AGY_LIST" | \
+    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/antigravity.jq" \
+    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
+assert_contains "antigravity jq list_dir" "List " "$AGY_LIST_OUT"
+
+AGY_UNKNOWN='{"event":"step_update","step_update":{"conversation_id":"c1","step_index":7,"state":"DONE","step_type":"tool","tool_name":"some_custom_tool","tool_info":{"name":"some_custom_tool","parameters":{}}}}'
+AGY_UNK_OUT=$(echo "$AGY_UNKNOWN" | \
+    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/antigravity.jq" \
+    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
+assert_contains "antigravity jq unknown tool" "some_custom_tool" "$AGY_UNK_OUT"
+
+# Antigravity CLI thought event via file boundary.
+AGY_THINK='{"event":"step_update","step_update":{"conversation_id":"c1","step_index":8,"state":"DONE","step_type":"thought","content":"Reviewing the build configuration."}}'
+AGY_THINK_OUT=$(echo "$AGY_THINK" | \
+    AGENT_ID=5 SWARM_JQ_FILTER_FILE="$TMPDIR/antigravity.jq" \
+    bash "$FILTER_DIR/activity-filter.sh" 2>/dev/null || true)
+assert_contains "antigravity jq thought event" "Think:" "$AGY_THINK_OUT"
+assert_contains "antigravity jq thought content" "Reviewing the build" "$AGY_THINK_OUT"
+
+# ============================================================
+echo ""
+echo "=== 27. Antigravity CLI — agent_extract_stats with real stream-json ==="
+
+source "$DRIVERS_DIR/antigravity-cli.sh"
+
+cat > "$TMPDIR/agy-real.jsonl" <<'EOF'
+{"event":"init","conversation_id":"c3b66b04","init":{"cwd":"/workspace","tools":["run_command","read_file"],"permission_mode":"always-proceed"}}
+{"event":"step_update","step_update":{"conversation_id":"c3b66b04","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"c3b66b04","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Done.\n","duration_seconds":6.28,"usage":{"input_tokens":10302,"output_tokens":582,"thinking_tokens":551,"cache_read_tokens":8113,"total_tokens":10884}}}
+{"event":"result","result":{"conversation_id":"c3b66b04","status":"SUCCESS","response":"Done.\n","duration_seconds":6.88,"num_turns":1,"usage":{"input_tokens":10418,"output_tokens":589,"thinking_tokens":551,"cache_read_tokens":8113,"total_tokens":11007}}}
 EOF
 
-GSTATS=$(agent_extract_stats "$TMPDIR/gemini-real.jsonl")
-IFS=$'\t' read -r g_cost g_in g_out g_cache_rd g_cache_cr g_dur g_api_ms g_turns <<< "$GSTATS"
+ASTATS=$(agent_extract_stats "$TMPDIR/agy-real.jsonl")
+IFS=$'\t' read -r a_cost a_in a_out a_cache_rd a_cache_cr a_dur a_api_ms a_turns <<< "$ASTATS"
 
-assert_eq "real gemini cost"      "0"       "$g_cost"
-assert_eq "real gemini input"     "5356301" "$g_in"
-assert_eq "real gemini output"    "5498"    "$g_out"
-assert_eq "real gemini cached"    "4713012" "$g_cache_rd"
-assert_eq "real gemini cache_cr"  "0"       "$g_cache_cr"
-assert_eq "real gemini duration"  "597113"  "$g_dur"
-assert_eq "real gemini turns"     "92"      "$g_turns"
+assert_eq "real antigravity cost"      "0"     "$a_cost"
+assert_eq "real antigravity input"     "10418" "$a_in"
+assert_eq "real antigravity output"    "589"   "$a_out"
+assert_eq "real antigravity cached"    "8113"  "$a_cache_rd"
+assert_eq "real antigravity cache_cr"  "0"     "$a_cache_cr"
+assert_eq "real antigravity duration"  "6880"  "$a_dur"
+assert_eq "real antigravity turns"     "1"     "$a_turns"
 
 # ============================================================
 echo ""
-echo "=== 28. agent_docker_auth edge cases — Gemini CLI ==="
+echo "=== 28. agent_docker_auth edge cases — Antigravity CLI ==="
 
-source "$DRIVERS_DIR/gemini-cli.sh"
+source "$DRIVERS_DIR/antigravity-cli.sh"
 
 # Per-agent api_key overrides GEMINI_API_KEY env.
-AUTH_OUT=$(GEMINI_API_KEY="env-key" agent_docker_auth "per-agent-key" "" "" "")
-assert_contains "gemini per-agent key" "GEMINI_API_KEY=per-agent-key" "$AUTH_OUT"
+AUTH_OUT=$(GEMINI_API_KEY="env-key" GOOGLE_GEMINI_BASE_URL="" \
+    agent_docker_auth "per-agent-key" "" "" "")
+assert_contains "antigravity per-agent key" "GEMINI_API_KEY=per-agent-key" "$AUTH_OUT"
 
 # No credentials at all — no key flags, still sets SWARM_AUTH_MODE.
-AUTH_OUT=$(GEMINI_API_KEY="" agent_docker_auth "" "" "" "")
-assert_contains "gemini no creds has auth mode" "SWARM_AUTH_MODE=" "$AUTH_OUT"
+AUTH_OUT=$(GEMINI_API_KEY="" GOOGLE_GEMINI_BASE_URL="" \
+    agent_docker_auth "" "" "" "")
+assert_contains "antigravity no creds has auth mode" "SWARM_AUTH_MODE=" "$AUTH_OUT"
 _line_count=$(echo "$AUTH_OUT" | grep -c "GEMINI_API_KEY" || true)
-assert_eq "gemini no creds no key flag" "0" "$_line_count"
+assert_eq "antigravity no creds no key flag" "0" "$_line_count"
 
 # ============================================================
 echo ""
@@ -778,27 +792,27 @@ assert_eq "cc clean log not retriable" "" "$RETRY_OUT"
 
 # ============================================================
 echo ""
-echo "=== 24. agent_is_retriable — Gemini CLI driver ==="
+echo "=== 24. agent_is_retriable — Antigravity CLI driver ==="
 
-source "$DRIVERS_DIR/gemini-cli.sh"
+source "$DRIVERS_DIR/antigravity-cli.sh"
 
-cat > "$TMPDIR/gem-quota.jsonl" <<'EOF'
-{"type":"result","status":"error","error":{"type":"Error","message":"RESOURCE_EXHAUSTED: quota exceeded"}}
+cat > "$TMPDIR/agy-quota-retry.jsonl" <<'EOF'
+{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota exceeded"}}
 EOF
-RETRY_OUT=$(agent_is_retriable "$TMPDIR/gem-quota.jsonl" 1)
-assert_not_empty "gemini quota is retriable" "$RETRY_OUT"
+RETRY_OUT=$(agent_is_retriable "$TMPDIR/agy-quota-retry.jsonl" 1)
+assert_not_empty "antigravity quota is retriable" "$RETRY_OUT"
 
-cat > "$TMPDIR/gem-429.jsonl" <<'EOF'
-{"type":"result","status":"error","error":{"type":"Error","message":"429 Too many requests"}}
+cat > "$TMPDIR/agy-429.jsonl" <<'EOF'
+{"event":"result","result":{"status":"ERROR","error":"429 Too many requests"}}
 EOF
-RETRY_OUT=$(agent_is_retriable "$TMPDIR/gem-429.jsonl" 1)
-assert_not_empty "gemini 429 is retriable" "$RETRY_OUT"
+RETRY_OUT=$(agent_is_retriable "$TMPDIR/agy-429.jsonl" 1)
+assert_not_empty "antigravity 429 is retriable" "$RETRY_OUT"
 
-cat > "$TMPDIR/gem-auth.jsonl" <<'EOF'
-{"type":"result","status":"error","error":{"type":"Error","message":"Invalid API key"}}
+cat > "$TMPDIR/agy-auth.jsonl" <<'EOF'
+{"event":"result","result":{"status":"ERROR","error":"Invalid API key"}}
 EOF
-RETRY_OUT=$(agent_is_retriable "$TMPDIR/gem-auth.jsonl" 1)
-assert_eq "gemini auth not retriable" "" "$RETRY_OUT"
+RETRY_OUT=$(agent_is_retriable "$TMPDIR/agy-auth.jsonl" 1)
+assert_eq "antigravity auth not retriable" "" "$RETRY_OUT"
 
 # ============================================================
 echo ""
@@ -1319,7 +1333,7 @@ assert_eq "_run_reaped is defined" "function" \
 # `| stdbuf -oL tee "$logfile"` form is absent. Pin both per
 # driver. fake.sh is intentionally exempt -- it emits synthetic
 # JSONL inline and never spawns external children.
-for _drv in claude-code codex-cli gemini-cli; do
+for _drv in claude-code codex-cli antigravity-cli; do
     assert_eq "$_drv: adopts _run_reaped" "1" \
         "$(grep -cE '^[[:space:]]*_run_reaped "\$logfile"' "$DRIVERS_DIR/$_drv.sh")"
     assert_eq "$_drv: drops bare tee pipe" "0" \

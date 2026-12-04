@@ -470,7 +470,7 @@ agent_install_cmd > "$WORK/install"
 assert_eq "install disables lifecycle scripts" yes \
     "$(has --ignore-scripts "$WORK/install")"
 assert_eq "Node install includes Pi" yes \
-    "$(has '(gemini-cli|codex-cli|pi)' "$ROOT/Dockerfile")"
+    "$(has '(codex-cli|pi)' "$ROOT/Dockerfile")"
 
 printf '\n  %s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

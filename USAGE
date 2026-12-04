@@ -117,7 +117,10 @@ ENVIRONMENT VARIABLES
         Path to Codex auth file (ChatGPT subscription).
 
     GEMINI_API_KEY
-        Google API key (for Gemini CLI driver).
+        Google API key (for Antigravity CLI driver).
+
+    GOOGLE_GEMINI_BASE_URL
+        Optional custom Gemini API endpoint (for Antigravity CLI driver).
 
     PI_API_KEY
         Pi key for the selected provider; explicit group api_key takes
@@ -255,7 +258,7 @@ CONFIG FILE FIELDS
 
     - Claude Code: low, medium, high, max (Opus only).
     - Codex CLI: none, minimal, low, medium, high, xhigh.
-    - Gemini CLI: ignored.
+    - Antigravity CLI: low, medium, high, xhigh, max.
     - Pi: off, minimal, low, medium, high, xhigh, max; none maps to off. Pi
       clamps levels to the selected model's support.
 
@@ -716,7 +719,7 @@ ACTIVITY STREAMING
     Thinking/reasoning content appears as 'Think: <summary>' when the model
     produces it. Whether thinking is emitted depends on the model and
     configuration: Claude Code requires extended thinking to be enabled, and
-    Gemini CLI emits thought events only for models that support them.
+    Antigravity CLI emits thought events only for models that support them.
 
     On Opus 4.7 and later the Anthropic API default for thinking.display is
     "omitted": the thinking field is empty and the full reasoning is returned
@@ -1186,13 +1189,13 @@ DRIVERS
 
     Built-in drivers:
 
-    Driver       CLI     Default
+    Driver           CLI     Default
 
-    claude-code  claude  Yes
-    gemini-cli   gemini
-    codex-cli    codex
-    pi           pi
-    fake         (none)  Test double for unit testing
+    claude-code      claude  Yes
+    antigravity-cli  agy
+    codex-cli        codex
+    pi               pi
+    fake             (none)  Test double for unit testing
 
     Set the driver globally in swarm.json:
 

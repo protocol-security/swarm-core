@@ -97,7 +97,7 @@ _reap_watchdog() {
 # Args: <logfile> <cmd> [args...]
 #
 # WHY PROCESS GROUPS:
-#   Agent CLIs (codex, claude, gemini) commonly spawn helper
+#   Agent CLIs (codex, claude, agy) commonly spawn helper
 #   subprocesses -- MCP servers, subagents, reasoning workers, IPC
 #   brokers -- that inherit the parent's stdout.  When the CLI's
 #   main process exits without waiting for those children, the

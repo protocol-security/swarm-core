@@ -1,5 +1,11 @@
 swarm-core NEWS -- history of user-visible changes.
 
+Unreleased
+
+  - Breaking: replace the gemini-cli driver with antigravity-cli (agy).
+    Update swarmfiles from gemini-cli to antigravity-cli; GEMINI_API_KEY
+    still authenticates it, and effort and base_url are now forwarded.
+
 0.25.0 (2026-11-11)
 
   - Breaking: the six scripts are one command, bin/swarm.  launch.sh

@@ -32,17 +32,20 @@ RUN if echo ",$SWARM_AGENTS," | grep -q ",claude-code,"; then \
     fi
 ENV PATH="/home/agent/.local/bin:${PATH}"
 
-# --- Node.js (shared by Gemini CLI, Codex CLI, and Pi) ---
+# --- Antigravity CLI ---
+RUN if echo ",$SWARM_AGENTS," | grep -q ",antigravity-cli,"; then \
+        curl -fsSL https://antigravity.google/cli/install.sh \
+            -o /tmp/agy-install.sh \
+        && bash /tmp/agy-install.sh \
+        && rm /tmp/agy-install.sh; \
+    fi
+
+# --- Node.js (shared by Codex CLI and Pi) ---
 USER root
-RUN if echo ",$SWARM_AGENTS," | grep -qE ",(gemini-cli|codex-cli|pi),"; then \
+RUN if echo ",$SWARM_AGENTS," | grep -qE ",(codex-cli|pi),"; then \
         curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
         && apt-get install -y --no-install-recommends nodejs \
         && rm -rf /var/lib/apt/lists/*; \
-    fi
-
-# --- Gemini CLI ---
-RUN if echo ",$SWARM_AGENTS," | grep -q ",gemini-cli,"; then \
-        npm install -g @google/gemini-cli; \
     fi
 
 # --- Codex CLI ---

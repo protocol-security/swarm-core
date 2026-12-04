@@ -10,7 +10,7 @@
     {
       "count": 1,
       "model": "gemini-2.5-pro",
-      "driver": "gemini-cli"
+      "driver": "antigravity-cli"
     }
   ]
 }
