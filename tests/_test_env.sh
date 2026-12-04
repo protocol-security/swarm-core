@@ -25,7 +25,7 @@ case "${BASH_SOURCE[1]-}" in
             PI_CHATGPT_AUTH PI_CODING_AGENT_DIR \
             PI_COMPACTION_RESERVE_TOKENS PI_CONTEXT_WINDOW PI_EFFORT \
             PI_HTTP_IDLE_TIMEOUT_MS PI_MAX_RETRIES PI_MAX_TOKENS \
-            PI_REASONING PI_VERSION ;;
+            PI_OPENROUTER_ROUTING PI_REASONING PI_VERSION ;;
 esac
 
 # Succeed when a job started under job control can be stopped by

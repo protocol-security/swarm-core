@@ -137,6 +137,13 @@ agent_interactive_run() {
     _pi_invoke interactive "$model" "" "$append_file"
 }
 
+# PI_OPENROUTER_ROUTING as one line of JSON.  Fails unless it holds
+# exactly one JSON object.
+_pi_openrouter_routing() {
+    jq -cse 'if length == 1 and (.[0] | type) == "object" then .[0]
+        else error end' <<<"$PI_OPENROUTER_ROUTING" 2>/dev/null
+}
+
 # Keep generated settings and credentials outside the worktree. API-key
 # runs have private Pi homes. ChatGPT runs explicitly share a dedicated
 # home so Pi's auth.json.lock serializes refresh and token persistence.
@@ -177,6 +184,21 @@ agent_settings() {
         echo "ERROR: PI_COMPACTION_RESERVE_TOKENS must be a non-negative" \
             "integer." >&2
         return 1
+    fi
+    # PI_OPENROUTER_ROUTING is OpenRouter's provider routing, such as
+    # {"zdr": true} for zero data retention endpoints only.  Pi sends it
+    # with every request of the openrouter provider; other providers
+    # never see it.  Once set it is never dropped: an invalid value stops
+    # the agent, and without base_url it still reaches models.json.
+    local routing=null
+    if [ -n "${PI_OPENROUTER_ROUTING:-}" ]; then
+        if ! routing=$(_pi_openrouter_routing); then
+            echo "ERROR: PI_OPENROUTER_ROUTING must be one JSON object." >&2
+            return 1
+        fi
+        if [ "$provider" != openrouter ]; then
+            routing=null
+        fi
     fi
     (
         umask 077
@@ -261,6 +283,7 @@ agent_settings() {
                 --argjson max "${PI_MAX_TOKENS:-8192}" \
                 --argjson reasoning "$reasoning" \
                 --arg api_key "${PI_API_KEY:-}" \
+                --argjson routing "$routing" \
                 '{
                     providers: {
                         ($provider): ({
@@ -292,9 +315,18 @@ agent_settings() {
                             else {} end)]
                         } end) + (if $api_key != "" then
                             {apiKey: "$PI_API_KEY"}
+                        else {} end) + (if $routing != null then
+                            {compat: {openRouterRouting: $routing}}
                         else {} end))
                     }
                 }' > "$pi_home/models.json"
+        elif [ "$routing" != null ]; then
+            # The built-in provider keeps its endpoint and models.
+            jq -n --argjson routing "$routing" '{
+                providers: {
+                    openrouter: {compat: {openRouterRouting: $routing}}
+                }
+            }' > "$pi_home/models.json"
         fi
     )
 }
@@ -420,6 +452,17 @@ agent_docker_auth() {
             printf -- '-e\n%s=%s\n' "$_pv" "${!_pv}"
         fi
     done
+    # One line per argument here, so the routing goes as compact JSON.
+    # Callers ignore this function's status: an invalid value goes as
+    # "invalid", which the container refuses, rather than not at all.
+    if [ -n "${PI_OPENROUTER_ROUTING:-}" ]; then
+        local routing
+        if ! routing=$(_pi_openrouter_routing); then
+            echo "ERROR: PI_OPENROUTER_ROUTING must be one JSON object." >&2
+            routing=invalid
+        fi
+        printf -- '-e\nPI_OPENROUTER_ROUTING=%s\n' "$routing"
+    fi
     if [ -n "$base_url" ]; then
         printf -- '-e\nPI_BASE_URL=%s\n' "$base_url"
     fi

@@ -146,6 +146,11 @@ ENVIRONMENT VARIABLES
         Pi driver: compaction.reserveTokens written to the container's Pi
         settings. See Pi timeouts ("Pi timeouts and retries").
 
+    PI_OPENROUTER_ROUTING (default: none)
+        Pi driver: a JSON object sent as OpenRouter's provider routing with
+        every request of the openrouter provider, such as '{"zdr": true}'.
+        See "OpenRouter routing through Pi".
+
     SWARM_CONFIG
         Path to swarmfile (or place swarm.json in repo root).
 
@@ -1069,6 +1074,22 @@ AUTH MODES
     owns retries; Pi's automatic retry and cache warming are disabled. Costs
     are Pi's provider-reported usage multiplied by its catalog rates, not a
     subscription invoice. Timing uses the harness's wall-clock fallback.
+
+  OpenRouter routing through Pi
+
+    OpenRouter routes each request to one of several providers.
+    PI_OPENROUTER_ROUTING, a JSON object, is sent as OpenRouter's provider
+    routing with every request of Pi's openrouter provider, for example to
+    keep requests on zero data retention endpoints and off quantized ones:
+
+        PI_OPENROUTER_ROUTING='{"zdr": true, "data_collection": "deny",
+            "quantizations": ["fp8", "bf16"]}'
+
+    Set it in the host environment or through docker_args; it applies to
+    every agent of the run, and models of other providers never send it.
+    It goes into the provider's compat in Pi's models.json, with or without
+    base_url. A value that is not one JSON object stops the agent instead
+    of running it without the routing.
 
   Pi timeouts and retries
 

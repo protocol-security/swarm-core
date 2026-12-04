@@ -8,6 +8,8 @@ Unreleased
   - Keep the image the agents ran under a second name,
     <project>-agent-keep:<id>, until cleanup, so a post-process rebuild
     cannot delete it while their stopped containers still need it.
+  - Add PI_OPENROUTER_ROUTING, a JSON object that Pi sends as OpenRouter's
+    provider routing with every request, for example {"zdr": true}.
 
 0.25.0 (2026-11-11)
 
