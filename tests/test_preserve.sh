@@ -633,6 +633,30 @@ git -C "$W" config lfs.storage /elsewhere
 assert_eq "an lfs.storage setting blocks" "1" \
     "$(has_line "$(scan worktree "$W" full)" 'block lfs-storage .git /elsewhere')"
 git -C "$W" config --unset lfs.storage
+# A shallow clone lacks the parents of its boundary commits, so no
+# bundle can carry its history: the scan reports it with its path and
+# ends there, with no bundle, instead of failing.
+SHW="$TMPDIR/shallow-ws"
+git init -q "$SHW"
+g -C "$SHW" commit -q --allow-empty -m top
+mkdir -p "$SHW/vendor"
+git clone -q --depth 1 "file://$WORK" "$SHW/vendor/dep" 2>/dev/null
+out=$(scan worktree "$SHW" full)
+assert_eq "a nested shallow clone: the scan completes" "" \
+    "$(cat "$out/.rc" 2>/dev/null)"
+assert_eq "a nested shallow clone blocks with its path" "1" \
+    "$(has_line "$out" 'block shallow vendor/dep/.git')"
+assert_eq "a nested shallow clone leaves no bundle" "false" \
+    "$([ -e "$out/bundle" ] && echo true || echo false)"
+git clone -q --bare --depth 1 "file://$WORK" "$TMPDIR/shallow-bare.git" \
+    2>/dev/null
+out=$(scan gitdir "$TMPDIR/shallow-bare.git" -)
+assert_eq "a shallow bare repo: the scan completes" "" \
+    "$(cat "$out/.rc" 2>/dev/null)"
+assert_eq "a shallow bare repo blocks" "1" \
+    "$(has_line "$out" 'block shallow ')"
+assert_eq "a shallow bare repo leaves no bundle" "false" \
+    "$([ -e "$out/bundle" ] && echo true || echo false)"
 
 # Module repositories are found at any depth, initialized or not.
 SUB="$TMPDIR/subsrc"
