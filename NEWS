@@ -2,6 +2,8 @@ swarm-core NEWS -- history of user-visible changes.
 
 Unreleased
 
+  - Let eligible Codex accounts and models opt in to Daybreak for agents and
+    interactive sessions with CODEX_DAYBREAK=1. The setting grants no access.
   - Name a shallow clone in a workspace when cleanup or retire refuses
     it; the scan used to fail there without saying which path.
 

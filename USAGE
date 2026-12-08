@@ -995,6 +995,11 @@ AUTH MODES
     The auth file is bind-mounted read-only into containers. Override the path
     with CODEX_AUTH_JSON=/path/to/auth.json.
 
+    Set CODEX_DAYBREAK=1 on the host to enable Daybreak for Codex agents and
+    interactive sessions. The driver forwards the opt-in to their containers
+    and invokes Codex with '-c daybreak=true'. The selected account and model
+    must be eligible for Daybreak; setting this variable grants no access.
+
   Pi
 
     Set '"driver": "pi"' for numbered agents, interactive profiles, or

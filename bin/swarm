@@ -1029,11 +1029,9 @@ HELP
     done < <(agent_docker_auth "$agent_api_key" "$agent_auth_token" \
         "$agent_auth" "$agent_base_url")
 
-    if [ -n "$agent_effort" ]; then
-        while IFS= read -r _de; do
-            [ -n "$_de" ] && EXTRA_ENV+=("$_de")
-        done < <(agent_docker_env "$agent_effort")
-    fi
+    while IFS= read -r _de; do
+        [ -n "$_de" ] && EXTRA_ENV+=("$_de")
+    done < <(agent_docker_env "$agent_effort")
 
     # Forward Pi settings overrides from the host environment.
     for _pv in PI_HTTP_IDLE_TIMEOUT_MS PI_MAX_RETRIES \
@@ -1236,11 +1234,9 @@ cmd_start() {
         done < <(agent_docker_auth "$agent_api_key" "$agent_auth_token" "$agent_auth" "$agent_base_url")
 
         local eff="${agent_effort:-}"
-        if [ -n "$eff" ]; then
-            while IFS= read -r _de; do
-                [ -n "$_de" ] && EXTRA_ENV+=("$_de")
-            done < <(agent_docker_env "$eff")
-        fi
+        while IFS= read -r _de; do
+            [ -n "$_de" ] && EXTRA_ENV+=("$_de")
+        done < <(agent_docker_env "$eff")
 
         # Forward Pi settings overrides from the host environment.
         for _pv in PI_HTTP_IDLE_TIMEOUT_MS PI_MAX_RETRIES \
@@ -1777,11 +1773,9 @@ cmd_post_process() {
         [ -n "$_ae" ] && EXTRA_ENV+=("$_ae")
     done < <(agent_docker_auth "$pp_api_key" "$pp_auth_token" "$pp_auth" "$pp_base_url")
 
-    if [ -n "$pp_effort" ]; then
-        while IFS= read -r _de; do
-            [ -n "$_de" ] && EXTRA_ENV+=("$_de")
-        done < <(agent_docker_env "$pp_effort")
-    fi
+    while IFS= read -r _de; do
+        [ -n "$_de" ] && EXTRA_ENV+=("$_de")
+    done < <(agent_docker_env "$pp_effort")
 
     # Forward Pi settings overrides from the host environment.
     for _pv in PI_HTTP_IDLE_TIMEOUT_MS PI_MAX_RETRIES \

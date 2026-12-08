@@ -1171,14 +1171,49 @@ assert_eq "codex auth not retriable" "" "$RETRY_OUT"
 echo ""
 echo "=== 35. Codex driver — agent_docker_env ==="
 
-CDX_ENV=$(agent_docker_env "high")
+CDX_ENV=$(CODEX_DAYBREAK=0 agent_docker_env "high")
 assert_contains "codex docker_env effort flag" "CODEX_EFFORT=high" "$CDX_ENV"
+assert_contains "codex docker_env disables daybreak by default" \
+    "CODEX_DAYBREAK=0" "$CDX_ENV"
 
-CDX_ENV=$(agent_docker_env "low")
+CDX_ENV=$(CODEX_DAYBREAK=0 agent_docker_env "low")
 assert_contains "codex docker_env effort low" "CODEX_EFFORT=low" "$CDX_ENV"
 
-CDX_ENV=$(agent_docker_env "")
-assert_eq "codex docker_env empty effort" "" "$CDX_ENV"
+CDX_ENV=$(CODEX_DAYBREAK=0 agent_docker_env "")
+assert_eq "codex docker_env empty effort" $'-e\nCODEX_DAYBREAK=0' "$CDX_ENV"
+
+assert_eq "codex daybreak args disabled when unset" "" \
+    "$(CODEX_DAYBREAK="" agent_codex_daybreak_args)"
+assert_eq "codex daybreak args disabled for zero" "" \
+    "$(CODEX_DAYBREAK=0 agent_codex_daybreak_args)"
+assert_eq "codex daybreak args disabled for false" "" \
+    "$(CODEX_DAYBREAK=false agent_codex_daybreak_args)"
+assert_eq "codex daybreak args enabled explicitly" $'-c\ndaybreak=true' \
+    "$(CODEX_DAYBREAK=1 agent_codex_daybreak_args)"
+
+CDX_RUN=$(
+    _run_reaped() { printf '%s\n' "$@"; }
+    CODEX_DAYBREAK=1 agent_run "gpt-daybreak-blue-latest" "prompt" "/tmp/log"
+)
+assert_contains "codex run enables daybreak" "daybreak=true" "$CDX_RUN"
+
+CDX_INTERACTIVE=$(
+    codex() { printf '%s\n' "$@"; }
+    CODEX_DAYBREAK=1 agent_interactive_run "gpt-daybreak-blue-latest" ""
+)
+assert_contains "codex interactive enables daybreak" "daybreak=true" "$CDX_INTERACTIVE"
+
+CDX_ENV=$(CODEX_DAYBREAK=1 agent_docker_env "high")
+assert_eq "codex docker_env forwards effort and daybreak" \
+    $'-e\nCODEX_EFFORT=high\n-e\nCODEX_DAYBREAK=1' "$CDX_ENV"
+
+CDX_ENV=$(CODEX_DAYBREAK=1 agent_docker_env "")
+assert_eq "codex docker_env forwards daybreak without effort" \
+    $'-e\nCODEX_DAYBREAK=1' "$CDX_ENV"
+
+CDX_ENV=$(CODEX_DAYBREAK=0 agent_docker_env "high")
+assert_eq "codex docker_env explicitly disables daybreak" \
+    $'-e\nCODEX_EFFORT=high\n-e\nCODEX_DAYBREAK=0' "$CDX_ENV"
 
 # ============================================================
 echo ""

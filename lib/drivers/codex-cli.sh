@@ -18,6 +18,12 @@ agent_version() {
     echo "${v:-unknown}"
 }
 
+agent_codex_daybreak_args() {
+    if [ "${CODEX_DAYBREAK:-}" = "1" ]; then
+        printf '%s\n' '-c' 'daybreak=true'
+    fi
+}
+
 # Run one agent session.
 # Args: <model> <prompt_text> <logfile> [append_system_prompt_file]
 agent_run() {
@@ -35,6 +41,10 @@ agent_run() {
     if [ -n "${CODEX_EFFORT:-}" ]; then
         effort_args=(-c "model_reasoning_effort=\"${CODEX_EFFORT}\"")
     fi
+    local daybreak_args=() daybreak_arg
+    while IFS= read -r daybreak_arg; do
+        daybreak_args+=("$daybreak_arg")
+    done < <(agent_codex_daybreak_args)
 
     # _run_reaped puts codex in its own process group and SIGKILLs
     # the group after codex exits, so surviving children (MCP
@@ -46,6 +56,7 @@ agent_run() {
         --json \
         --skip-git-repo-check \
         "${effort_args[@]+"${effort_args[@]}"}" \
+        "${daybreak_args[@]+"${daybreak_args[@]}"}" \
         "$prompt_text"
 }
 
@@ -65,6 +76,10 @@ agent_interactive_run() {
     if [ -n "${CODEX_EFFORT:-}" ]; then
         effort_args=(-c "model_reasoning_effort=\"${CODEX_EFFORT}\"")
     fi
+    local daybreak_args=() daybreak_arg
+    while IFS= read -r daybreak_arg; do
+        daybreak_args+=("$daybreak_arg")
+    done < <(agent_codex_daybreak_args)
 
     if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
         printf 'Profile prompt is available at %s\n' "$prompt_file"
@@ -74,7 +89,8 @@ agent_interactive_run() {
         --dangerously-bypass-approvals-and-sandbox \
         -m "$model" \
         --skip-git-repo-check \
-        "${effort_args[@]+"${effort_args[@]}"}"
+        "${effort_args[@]+"${effort_args[@]}"}" \
+        "${daybreak_args[@]+"${daybreak_args[@]}"}"
 }
 
 # Write agent-specific settings and authenticate.
@@ -271,6 +287,11 @@ agent_docker_env() {
     local effort="${1:-}"
     if [ -n "$effort" ]; then
         printf -- '-e\nCODEX_EFFORT=%s\n' "$effort"
+    fi
+    if [ "${CODEX_DAYBREAK:-}" = "1" ]; then
+        printf -- '-e\nCODEX_DAYBREAK=1\n'
+    else
+        printf -- '-e\nCODEX_DAYBREAK=0\n'
     fi
 }
 
