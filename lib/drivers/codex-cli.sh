@@ -183,6 +183,14 @@ agent_activity_jq() {
 def truncate(n):
   if length > n then .[:n-3] + "..." else . end;
 
+def safe_text:
+  tostring | gsub("[[:cntrl:]]"; " ");
+
+def provider_session:
+  select(type == "string") |
+  select(length > 0 and length <= 200) |
+  select(test("\\A[A-Za-z0-9][A-Za-z0-9._:-]*\\z"));
+
 def first_line:
   split("\n")[0] // .;
 
@@ -196,19 +204,22 @@ def reset:
   "\u001b[0m";
 
 fromjson? // empty |
-if .type == "item.started" then
+if .type == "thread.started" then
+  (.thread_id // empty | provider_session) |
+  "\(prefix) Provider session: \(.)" + reset
+elif .type == "item.started" then
   .item |
   if .type == "command_execution" then
-    "\(prefix) Shell: " + ((.command // "") | first_line | truncate(80)) + reset
+    "\(prefix) Shell: " + ((.command // "") | first_line | safe_text | truncate(80)) + reset
   elif .type == "web_search" then
-    "\(prefix) Search: " + (.query // "") + reset
+    "\(prefix) Search: " + ((.query // "") | safe_text) + reset
   else empty end
 elif .type == "item.completed" then
   .item |
   if .type == "file_change" then
-    "\(prefix) Edit " + ((.changes[0].path // "") | first_line) + reset
+    "\(prefix) Edit " + ((.changes[0].path // "") | first_line | safe_text) + reset
   elif .type == "mcp_tool_call" then
-    "\(prefix) MCP: " + (.tool_name // "unknown") + reset
+    "\(prefix) MCP: " + ((.tool_name // "unknown") | safe_text) + reset
   else empty end
 else empty end
 JQ

@@ -413,8 +413,10 @@ agent_is_retriable() {
 
 agent_activity_jq() {
     cat <<'JQ'
+def safe_text:
+  tostring | gsub("[[:cntrl:]]"; " ");
 def short:
-  split("\n")[0] | if length > 80 then .[:77] + "..." else . end;
+  split("\n")[0] | safe_text | if length > 80 then .[:77] + "..." else . end;
 def prefix:
   "\u001b[33m\(now | strftime("%H:%M:%S"))   agent[\($id)]";
 def reset: "\u001b[0m";
@@ -425,7 +427,7 @@ if .type == "tool_execution_start" then
    elif .toolName == "write" then "Write " + (.args.path // "")
    elif .toolName == "edit" then "Edit " + (.args.path // "")
    else .toolName // "tool" end) as $text |
-  "\(prefix) " + $text + reset
+  "\(prefix) " + ($text | safe_text) + reset
 elif .type == "message_end" and .message.role == "assistant" then
   .message.content[]? | select(.type == "thinking") |
   (.thinking // "" | short) as $text | select($text != "") |

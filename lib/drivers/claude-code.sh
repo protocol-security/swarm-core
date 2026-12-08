@@ -85,6 +85,14 @@ agent_activity_jq() {
 def truncate(n):
   if length > n then .[:n-3] + "..." else . end;
 
+def safe_text:
+  tostring | gsub("[[:cntrl:]]"; " ");
+
+def provider_session:
+  select(type == "string") |
+  select(length > 0 and length <= 200) |
+  select(test("\\A[A-Za-z0-9][A-Za-z0-9._:-]*\\z"));
+
 def first_line:
   split("\n")[0] // .;
 
@@ -98,27 +106,32 @@ def reset:
   "\u001b[0m";
 
 fromjson? // empty |
-select(.type == "assistant") |
-.message.content[]? |
-if .type == "thinking" then
-  ((.thinking // "") | first_line | truncate(80)) as $s |
-  if ($s | length) > 0 then
-    "\(prefix) Think: " + $s + reset
-  elif ((.signature // "") | length) > 0 then
-    "\(prefix) Think: [encrypted]" + reset
-  else
-    "\(prefix) Think: [empty]" + reset
-  end
-elif .type == "tool_use" then
-  if   .name == "Bash"  then "\(prefix) Shell: " + ((.input.command // "") | first_line | truncate(80)) + reset
-  elif .name == "Read"  then "\(prefix) Read "  + (.input.file_path // .input.path // "") + reset
-  elif .name == "Write" then "\(prefix) Write " + (.input.file_path // .input.path // "") + reset
-  elif .name == "Edit"  then "\(prefix) Edit "  + (.input.file_path // .input.path // "") + reset
-  elif .name == "MultiEdit" then "\(prefix) MultiEdit " + (.input.file_path // .input.path // "") + reset
-  elif .name == "Glob"  then "\(prefix) Glob "  + (.input.pattern // "") + reset
-  elif .name == "Grep"  then "\(prefix) Grep "  + (.input.pattern // "") + reset
-  elif .name == "Task"  then "\(prefix) Task: " + ((.input.description // .input.prompt // "") | first_line | truncate(60)) + reset
-  else "\(prefix) " + .name + reset
+if .type == "system" and .subtype == "init" then
+  (.session_id // empty | provider_session) |
+  "\(prefix) Provider session: \(.)" + reset
+elif .type == "assistant" then
+  .message.content[]? |
+  if .type == "thinking" then
+    ((.thinking // "") | first_line | safe_text | truncate(80)) as $s |
+    if ($s | length) > 0 then
+      "\(prefix) Think: " + $s + reset
+    elif ((.signature // "") | length) > 0 then
+      "\(prefix) Think: [encrypted]" + reset
+    else
+      "\(prefix) Think: [empty]" + reset
+    end
+  elif .type == "tool_use" then
+    if   .name == "Bash"  then "\(prefix) Shell: " + ((.input.command // "") | first_line | safe_text | truncate(80)) + reset
+    elif .name == "Read"  then "\(prefix) Read "  + ((.input.file_path // .input.path // "") | safe_text) + reset
+    elif .name == "Write" then "\(prefix) Write " + ((.input.file_path // .input.path // "") | safe_text) + reset
+    elif .name == "Edit"  then "\(prefix) Edit "  + ((.input.file_path // .input.path // "") | safe_text) + reset
+    elif .name == "MultiEdit" then "\(prefix) MultiEdit " + ((.input.file_path // .input.path // "") | safe_text) + reset
+    elif .name == "Glob"  then "\(prefix) Glob "  + ((.input.pattern // "") | safe_text) + reset
+    elif .name == "Grep"  then "\(prefix) Grep "  + ((.input.pattern // "") | safe_text) + reset
+    elif .name == "Task"  then "\(prefix) Task: " + ((.input.description // .input.prompt // "") | first_line | safe_text | truncate(60)) + reset
+    else "\(prefix) " + (.name | safe_text) + reset
+    end
+  else empty
   end
 else empty
 end

@@ -125,6 +125,9 @@ agent_activity_jq() {
 def truncate(n):
   if length > n then .[:n-3] + "..." else . end;
 
+def safe_text:
+  tostring | gsub("[[:cntrl:]]"; " ");
+
 def first_line:
   split("\n")[0] // .;
 
@@ -142,27 +145,27 @@ select(.event == "step_update") |
 .step_update |
 if .step_type == "thought" and .state == "DONE" then
   "\(prefix) Think: "
-  + ((.text_delta // .content // "") | first_line | truncate(80)) + reset
+  + ((.text_delta // .content // "") | first_line | safe_text | truncate(80)) + reset
 elif .step_type == "tool" and .state == "DONE" then
-  (.tool_name // .tool_info.name // "unknown") as $name |
+  ((.tool_name // .tool_info.name // "unknown") | safe_text) as $name |
   (.tool_info.parameters // {}) as $p |
   if $name == "run_command" or $name == "run_shell_command" then
     "\(prefix) Shell: "
-    + (($p.CommandLine // $p.command // "") | first_line | truncate(80))
+    + (($p.CommandLine // $p.command // "") | first_line | safe_text | truncate(80))
     + reset
   elif $name == "read_file" then
-    "\(prefix) Read " + ($p.Path // $p.file_path // $p.path // "") + reset
+    "\(prefix) Read " + (($p.Path // $p.file_path // $p.path // "") | safe_text) + reset
   elif $name == "write_file" or $name == "write_to_file" then
-    "\(prefix) Write " + ($p.Path // $p.file_path // $p.path // "") + reset
+    "\(prefix) Write " + (($p.Path // $p.file_path // $p.path // "") | safe_text) + reset
   elif $name == "edit_file" then
-    "\(prefix) Edit " + ($p.Path // $p.file_path // $p.path // "") + reset
+    "\(prefix) Edit " + (($p.Path // $p.file_path // $p.path // "") | safe_text) + reset
   elif $name == "list_dir" or $name == "list_directory" then
     "\(prefix) List "
-    + ($p.DirectoryPath // $p.dir_path // $p.path // "") + reset
+    + (($p.DirectoryPath // $p.dir_path // $p.path // "") | safe_text) + reset
   elif $name == "grep_search" then
-    "\(prefix) Grep " + ($p.Query // $p.pattern // "") + reset
+    "\(prefix) Grep " + (($p.Query // $p.pattern // "") | safe_text) + reset
   elif $name == "find_by_name" then
-    "\(prefix) Find " + ($p.Pattern // $p.pattern // "") + reset
+    "\(prefix) Find " + (($p.Pattern // $p.pattern // "") | safe_text) + reset
   else
     "\(prefix) " + $name + reset
   end

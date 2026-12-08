@@ -49,19 +49,29 @@ agent_is_retriable() { :; }
 # parser since the fake driver emits the standard format.
 agent_extract_stats() { _extract_jsonl_stats "$1"; }
 
-# Activity jq filter — fake agent emits no tool_use blocks, so
-# the filter is a no-op that still accepts the same JSONL format.
+# Activity jq filter — records the synthetic provider session and
+# accepts the same activity format as the real drivers.
 agent_activity_jq() {
     cat <<'JQ'
 def ts: now | strftime("%H:%M:%S");
 def prefix: "\u001b[33m\(ts)   agent[\($id)]";
 def reset: "\u001b[0m";
+def safe_text: tostring | gsub("[[:cntrl:]]"; " ");
+def provider_session:
+  select(type == "string") |
+  select(length > 0 and length <= 200) |
+  select(test("\\A[A-Za-z0-9][A-Za-z0-9._:-]*\\z"));
 
 fromjson? // empty |
-select(.type == "assistant") |
-.message.content[]? |
-if .type == "thinking" then "\(prefix) Think" + reset
-elif .type == "tool_use" then "\(prefix) " + .name + reset
+if .type == "system" and .subtype == "init" then
+  (.session_id // empty | provider_session) |
+  "\(prefix) Provider session: \(.)" + reset
+elif .type == "assistant" then
+  .message.content[]? |
+  if .type == "thinking" then "\(prefix) Think" + reset
+  elif .type == "tool_use" then "\(prefix) " + (.name | safe_text) + reset
+  else empty
+  end
 else empty
 end
 JQ
