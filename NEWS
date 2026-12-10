@@ -1,6 +1,6 @@
 swarm-core NEWS -- history of user-visible changes.
 
-Unreleased
+0.27.0 (2026-12-10)
 
   - Let eligible Codex accounts and models opt in to Daybreak for agents and
     interactive sessions with CODEX_DAYBREAK=1. The setting grants no access.
