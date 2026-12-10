@@ -107,10 +107,10 @@ assert_eq "first line only" "agent[1] Shell: echo hello" "$OUT"
 
 # ============================================================
 echo ""
-echo "=== 7. Non-tool events are silent ==="
+echo "=== 7. Session markers and non-activity events ==="
 
 OUT=$(run_filter 1 '{"type":"system","subtype":"init","session_id":"s","tools":["Bash"]}')
-assert_eq "system event silent" "" "$OUT"
+assert_eq "system init provider marker" "agent[1] Provider session: s" "$OUT"
 
 OUT=$(run_filter 1 '{"type":"result","subtype":"success","session_id":"s","total_cost_usd":0.01}')
 assert_eq "result event silent" "" "$OUT"
@@ -183,7 +183,8 @@ EOF
 
 OUT=$(AGENT_ID=5 "$FILTER" < "$TMPDIR/stream.jsonl" | strip_ts)
 LINES=$(echo "$OUT" | wc -l | tr -d ' ')
-assert_eq "two activity lines" "2" "$LINES"
+assert_eq "three activity lines" "3" "$LINES"
+assert_contains "provider session event" "agent[5] Provider session: s" "$OUT"
 assert_contains "read event" "agent[5] Read README.md" "$OUT"
 assert_contains "shell event" "agent[5] Shell: make build" "$OUT"
 
