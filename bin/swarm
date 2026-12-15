@@ -396,12 +396,23 @@ write_state_file() {
 
 create_bare_repo() {
     local label="${1:-bare repo}" expected_agents="${2:-}"
-    local base daemon new="${BARE_REPO}.new" format=""
+    local archived_base="${3:-}" base daemon
+    local new="${BARE_REPO}.new" format=""
     echo "--- Creating ${label} ---"
-    # The engagement starts from the commit the checkout has now.
-    base=$(git -C "$REPO_ROOT" rev-parse --verify --quiet 'HEAD^{commit}') \
-        || { echo "ERROR: ${REPO_ROOT} has no commit to start from." >&2
-             exit 1; }
+    # A normal engagement starts from the checkout's HEAD. Reprocessing
+    # imports an archived engagement and names its original base explicitly.
+    if [ -n "$archived_base" ]; then
+        base=$(git -C "$REPO_ROOT" rev-parse --verify --quiet \
+            "${archived_base}^{commit}") \
+            || { echo "ERROR: ${REPO_ROOT} lacks archived base ${archived_base}." >&2
+                 exit 1; }
+        [ "$base" = "$archived_base" ] \
+            || { echo "ERROR: archived base is not an exact object id." >&2; exit 1; }
+    else
+        base=$(git -C "$REPO_ROOT" rev-parse --verify --quiet 'HEAD^{commit}') \
+            || { echo "ERROR: ${REPO_ROOT} has no commit to start from." >&2
+                 exit 1; }
+    fi
     # The clean-runtime check came first; nothing is ever replaced.
     if [ -e "$BARE_REPO" ] || [ -L "$BARE_REPO" ] \
             || [ -e "$new" ] || [ -L "$new" ]; then
@@ -445,17 +456,31 @@ create_bare_repo() {
         exit 1
     fi
     # Through Git's transport (--no-local), not a copy of the object
-    # store: the bare repo gets new files, so the chmod below cannot
-    # reach the checkout's own through hardlinks; it borrows nothing
-    # through alternates; and it holds what the checkout's branches,
-    # tags and HEAD reach, without the objects only other refs
-    # (recovery refs among them), the reflogs or nothing reach, which
-    # each cleanup would otherwise keep again.  Later commands join any
-    # bare repo they find, so the clone gets its name only once it is
-    # ready.
-    if ! git clone --bare --no-local "$REPO_ROOT" "$new" \
-            || ! prepare_bare_repo "$new" "$base" \
-            || ! mv "$new" "$BARE_REPO"; then
+    # store. A normal run deliberately drops prior swarm refs. Archived
+    # reprocessing instead imports every verified ref and preserves it.
+    local prepared=false source_refs="$new/.swarm-source-refs"
+    local destination_refs="$new/.swarm-destination-refs"
+    if git clone --bare --no-local "$REPO_ROOT" "$new"; then
+        if [ -n "$archived_base" ]; then
+            if git -C "$new" fetch --quiet --no-tags "$REPO_ROOT" \
+                    '+refs/*:refs/*' \
+                    && git -C "$REPO_ROOT" for-each-ref --sort=refname \
+                        --format='%(refname) %(objectname)' \
+                        > "$source_refs" \
+                    && git -C "$new" for-each-ref --sort=refname \
+                        --format='%(refname) %(objectname)' \
+                        > "$destination_refs" \
+                    && cmp -s "$source_refs" "$destination_refs" \
+                    && prepare_archived_bare_repo "$new" "$base"; then
+                rm -f "$source_refs" "$destination_refs"
+                prepared=true
+            fi
+            rm -f "$source_refs" "$destination_refs"
+        elif prepare_bare_repo "$new" "$base"; then
+            prepared=true
+        fi
+    fi
+    if ! $prepared || ! mv "$new" "$BARE_REPO"; then
         echo "ERROR: cannot prepare ${BARE_REPO}." >&2
         # This user's files, which no container has seen yet.
         rm -rf "$new"
@@ -485,6 +510,30 @@ prepare_bare_repo() {
     # The container's agent user can have a different UID from the host
     # user, so the repo stays writable for everyone.  The owner-only
     # runtime directory around it keeps other host users out.
+    git -C "$dir" config core.sharedRepository world || return 1
+    chmod -R a+rwX "$dir" || return 1
+}
+
+# Set up a verified archived engagement for a post-process-only run. Unlike a
+# fresh engagement, every archived ref is input and must remain byte-for-byte
+# addressed by the same object id.
+prepare_archived_bare_repo() {
+    local dir="$1" base="$2" head existing existing_base
+    head=$(git -C "$REPO_ROOT" rev-parse --verify "HEAD^{commit}" 2>/dev/null) \
+        || return 1
+    git -C "$dir" cat-file -e "${base}^{commit}" || return 1
+    git -C "$dir" cat-file -e "${head}^{commit}" || return 1
+    existing=$(git -C "$dir" rev-parse --verify \
+        refs/heads/agent-work 2>/dev/null || true)
+    [ -z "$existing" ] || [ "$existing" = "$head" ] || return 1
+    existing_base=$(git -C "$dir" rev-parse --verify \
+        refs/swarm/base 2>/dev/null || true)
+    [ -z "$existing_base" ] || [ "$existing_base" = "$base" ] || return 1
+    git -C "$dir" update-ref refs/heads/agent-work "$head" || return 1
+    git -C "$dir" update-ref refs/swarm/base "$base" || return 1
+    git -C "$dir" symbolic-ref HEAD refs/heads/agent-work || return 1
+    git -C "$dir" fsck --no-progress --no-dangling --connectivity-only \
+        || return 1
     git -C "$dir" config core.sharedRepository world || return 1
     chmod -R a+rwX "$dir" || return 1
 }
@@ -1805,7 +1854,8 @@ cmd_post_process() {
         require_clean_runtime
         mirror_preflight
         build_image
-        create_bare_repo "bare repo for post-process"
+        create_bare_repo "bare repo for post-process" "" \
+            "${SWARM_REPROCESS_BASE:-}"
         mirror_submodules
     else
         swarm_engagement_join "$STATE_FILE" || exit 1

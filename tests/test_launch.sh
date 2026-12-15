@@ -1434,8 +1434,8 @@ _hl_sub_pack=${_hl_packs[0]}
 _hl_src_mode=$(_hl_mode "$_hl_src_pack")
 _hl_sub_mode=$(_hl_mode "$_hl_sub_pack")
 
-for _hl_fn in create_bare_repo prepare_bare_repo begin_engagement \
-        engagement_base mirror_submodules; do
+for _hl_fn in swarm_image_id_valid create_bare_repo prepare_bare_repo \
+        prepare_archived_bare_repo begin_engagement engagement_base mirror_submodules; do
     awk -v fn="$_hl_fn" '$0 ~ "^" fn "\\(\\)[[:space:]]*\\{" { p = 1 }
          p { print }
          p && /^\}[[:space:]]*$/ { exit }' "$_hl_launch"
@@ -1479,6 +1479,96 @@ assert_eq "checkout loose object keeps its mode" "$_hl_loose_mode" \
 _hl_alt=no
 [ -e "$_hl_dir/bare.git/objects/info/alternates" ] && _hl_alt=yes
 assert_eq "bare repo does not borrow objects" "no" "$_hl_alt"
+_hl_archive_base="$_hl_base_head"
+_hl_archive_head=$(git -C "$_hl_dir/src" rev-parse HEAD)
+git -C "$_hl_dir/src" checkout --detach -q "$_hl_archive_head"
+git -C "$_hl_dir/src" update-ref refs/swarm-recovery/archive "$_hl_archive_head"
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    swarm_docker_daemon_id() { printf 'TEST:DAEMON'; }
+    swarm_target_scratch_clean() { :; }
+    swarm_target_requested() { false; }
+    begin_engagement() { :; }
+    REPO_ROOT="$_hl_dir/src"
+    RUNTIME_DIR="$_hl_dir/archive-runtime"
+    BARE_REPO="$_hl_dir/archive.git"
+    STATE_FILE="$_hl_dir/archive-runtime/state.json"
+    mkdir -m 700 "$RUNTIME_DIR"
+    create_bare_repo "archived bare repo" "" "$_hl_archive_base"
+) >/dev/null 2>&1
+assert_eq "archived post-process seeds agent work from the restored HEAD" \
+    "$_hl_archive_head" \
+    "$(git -C "$_hl_dir/archive.git" rev-parse refs/heads/agent-work)"
+assert_eq "archived post-process imports non-branch refs" "$_hl_archive_head" \
+    "$(git -C "$_hl_dir/archive.git" rev-parse refs/swarm-recovery/archive)"
+assert_eq "archived post-process records the original base" "$_hl_archive_base" \
+    "$(git -C "$_hl_dir/archive.git" rev-parse refs/swarm/base)"
+rm -rf "$_hl_dir/archive.git" "$_hl_dir/archive-runtime"
+git -C "$_hl_dir/src" update-ref refs/swarm/base "$_hl_archive_head"
+_hl_conflict_rc=0
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    swarm_docker_daemon_id() { printf 'TEST:DAEMON'; }
+    swarm_target_scratch_clean() { :; }
+    swarm_target_requested() { false; }
+    begin_engagement() { :; }
+    REPO_ROOT="$_hl_dir/src"
+    RUNTIME_DIR="$_hl_dir/archive-runtime"
+    BARE_REPO="$_hl_dir/archive.git"
+    STATE_FILE="$_hl_dir/archive-runtime/state.json"
+    mkdir -m 700 "$RUNTIME_DIR"
+    create_bare_repo "archived bare repo" "" "$_hl_archive_base"
+) >/dev/null 2>&1 || _hl_conflict_rc=$?
+assert_eq "archived post-process rejects a conflicting base ref" true \
+    "$([ "$_hl_conflict_rc" -ne 0 ] && [ ! -e "$_hl_dir/archive.git" ] \
+        && echo true || echo false)"
+rm -rf "$_hl_dir/archive-runtime"
+git -C "$_hl_dir/src" update-ref -d refs/swarm/base
+mv "$_hl_dir/src/.git/HEAD" "$_hl_dir/src/.git/HEAD.saved"
+_hl_missing_head_rc=0
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    swarm_docker_daemon_id() { printf 'TEST:DAEMON'; }
+    swarm_target_scratch_clean() { :; }
+    swarm_target_requested() { false; }
+    begin_engagement() { :; }
+    REPO_ROOT="$_hl_dir/src"
+    RUNTIME_DIR="$_hl_dir/archive-runtime"
+    BARE_REPO="$_hl_dir/archive.git"
+    STATE_FILE="$_hl_dir/archive-runtime/state.json"
+    mkdir -m 700 "$RUNTIME_DIR"
+    create_bare_repo "archived bare repo" "" "$_hl_archive_base"
+) >/dev/null 2>&1 || _hl_missing_head_rc=$?
+mv "$_hl_dir/src/.git/HEAD.saved" "$_hl_dir/src/.git/HEAD"
+assert_eq "archived post-process rejects a missing restored HEAD" true \
+    "$([ "$_hl_missing_head_rc" -ne 0 ] && [ ! -e "$_hl_dir/archive.git" ] \
+        && echo true || echo false)"
+rm -rf "$_hl_dir/archive-runtime"
+git -C "$_hl_dir/src" config uploadpack.hideRefs refs/swarm-recovery/archive
+_hl_hidden_rc=0
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    swarm_docker_daemon_id() { printf 'TEST:DAEMON'; }
+    swarm_target_scratch_clean() { :; }
+    swarm_target_requested() { false; }
+    begin_engagement() { :; }
+    REPO_ROOT="$_hl_dir/src"
+    RUNTIME_DIR="$_hl_dir/archive-runtime"
+    BARE_REPO="$_hl_dir/archive.git"
+    STATE_FILE="$_hl_dir/archive-runtime/state.json"
+    mkdir -m 700 "$RUNTIME_DIR"
+    create_bare_repo "archived bare repo" "" "$_hl_archive_base"
+) >/dev/null 2>&1 || _hl_hidden_rc=$?
+assert_eq "archived post-process rejects a transport-hidden ref" true \
+    "$([ "$_hl_hidden_rc" -ne 0 ] && [ ! -e "$_hl_dir/archive.git" ] \
+        && echo true || echo false)"
+git -C "$_hl_dir/src" config --unset uploadpack.hideRefs
+
+
 mv "$_hl_dir/base" "$_hl_dir/base.moved"
 _hl_kept=no
 git -C "$_hl_dir/bare.git" cat-file -e "${_hl_base_head}^{commit}" \
