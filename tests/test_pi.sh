@@ -188,7 +188,8 @@ assert_eq "no OAuth fallback in explicit OAuth mode" \
     "$(CLAUDE_CODE_OAUTH_TOKEN='' agent_docker_auth '' '' oauth '' 2>/dev/null)"
 agent_docker_env high > "$WORK/env"
 assert_eq "effort forwarded" yes "$(has PI_EFFORT=high "$WORK/env")"
-assert_eq "empty effort leaves Pi default" "" "$(agent_docker_env '')"
+assert_eq "empty effort clears unsupported access program" \
+    $'-e\nSWARM_ACCESS_PROGRAM=' "$(agent_docker_env '')"
 
 export PI_CODING_AGENT_DIR="$WORK/pi-home"
 PI_API_KEY='!not-a-shell-command' PI_BASE_URL=https://example.test \

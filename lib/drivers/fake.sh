@@ -30,6 +30,64 @@ agent_run() {
     fi
 }
 
+# Produce deterministic provider-probe output without changing agent_run.
+# Args: <model> <output_log>
+# Write one byte beyond the independent probe-capture limit.
+_fake_probe_fill() {
+    dd if=/dev/zero bs=1048577 count=1 2>/dev/null \
+        | tr '\000' x > "$1"
+}
+
+agent_probe() {
+    local model="$1" output_log="$2"
+    local mode="${SWARM_FAKE_PROBE_MODE:-}"
+    case "$mode" in
+        malformed-log)
+            printf 'not-json\n' > "$output_log"
+            jq -cn --arg model "$model" \
+                '{type: "system", subtype: "init",
+                  session_id: "fake-01", model: $model}' >> "$output_log"
+            return 0 ;;
+        oversized-log|oversized-log-err|oversized-stdout|oversized-stderr)
+            jq -cn --arg model "$model" \
+                '{type: "system", subtype: "init",
+                  session_id: "fake-01", model: $model}' > "$output_log"
+            case "$mode" in
+                oversized-log) _fake_probe_fill "$output_log" ;;
+                oversized-log-err) _fake_probe_fill "${output_log}.err" ;;
+                oversized-stdout) _fake_probe_fill /dev/stdout ;;
+                oversized-stderr) _fake_probe_fill /dev/stderr ;;
+            esac
+            return 0 ;;
+        secret-session)
+            jq -cn --arg model "$model" \
+                '{type: "system", subtype: "init",
+                  session_id: "fake-safe-session", model: $model}' \
+                > "$output_log"
+            jq -cn --arg model "$model" \
+                '{type: "system", subtype: "init",
+                  session_id: "fake-secret-session", model: $model}' \
+                >> "$output_log"
+            jq -cn --arg model "$model" \
+                '{type: "system", subtype: "init",
+                  session_id: "sk-proj-abcdefghijk", model: $model}' \
+                >> "$output_log"
+            return 0 ;;
+        empty-failure)
+            : > "$output_log"
+            return 1 ;;
+    esac
+    if [ -n "${SWARM_FAKE_PROVIDER_FAILURE_FILE:-}" ]; then
+        jq -cn --arg model "$model" \
+            '{type: "system", subtype: "init",
+              session_id: "fake-failed-01", model: $model}' > "$output_log"
+        return 1
+    fi
+    jq -cn --arg model "$model" \
+        '{type: "system", subtype: "init",
+          session_id: "fake-01", model: $model}' > "$output_log"
+}
+
 agent_interactive_run() {
     local model="$1" prompt_file="${2:-}"
     printf 'Fake interactive session: model=%s prompt=%s\n' \
@@ -44,6 +102,21 @@ agent_detect_fatal() { :; }
 
 # Detect retriable errors — fake driver is never rate-limited.
 agent_is_retriable() { :; }
+
+# Deterministic evidence injection for harness and control-interface tests.
+# Normal fake-driver behavior remains silent.
+agent_failure_evidence() {
+    local _logfile="$1" _exit_code="${2:-0}"
+    local evidence_file="${SWARM_FAKE_PROVIDER_FAILURE_FILE:-}"
+    local evidence auth_json="${CODEX_AUTH_JSON:-${HOME}/.codex/auth.json}"
+    [ -n "$evidence_file" ] && [ -f "$evidence_file" ] || return 0
+    evidence=$(jq -sce '
+        map(select(.schema == "swarm-core.provider-failure/v1"))
+        | last
+        | select(type == "object")
+    ' "$evidence_file" 2>/dev/null) || return 1
+    _provider_project_evidence "$evidence" "$auth_json"
+}
 
 # Extract stats from session log — delegates to the shared JSONL
 # parser since the fake driver emits the standard format.
@@ -77,7 +150,10 @@ end
 JQ
 }
 
-agent_docker_env() { :; }
+agent_docker_env() {
+    _agent_access_program_none "${2:-}" || return 1
+    printf -- '-e\nSWARM_ACCESS_PROGRAM=\n'
+}
 
 agent_docker_auth() {
     printf -- '-e\nSWARM_AUTH_MODE=\n'

@@ -19,9 +19,16 @@ agent_version() {
 }
 
 agent_codex_daybreak_args() {
-    if [ "${CODEX_DAYBREAK:-}" = "1" ]; then
-        printf '%s\n' '-c' 'daybreak=true'
-    fi
+    local access_program="${1:-}"
+    case "$access_program" in
+        "") ;;
+        daybreak_blue)
+            printf '%s\n' '--cyber-access-program' 'daybreak_blue' ;;
+        *)
+            echo "ERROR: unsupported Codex access_program:" \
+                 "${access_program}." >&2
+            return 1 ;;
+    esac
 }
 
 # Run one agent session.
@@ -42,9 +49,11 @@ agent_run() {
         effort_args=(-c "model_reasoning_effort=\"${CODEX_EFFORT}\"")
     fi
     local daybreak_args=() daybreak_arg
+    agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}" \
+        >/dev/null || return 1
     while IFS= read -r daybreak_arg; do
         daybreak_args+=("$daybreak_arg")
-    done < <(agent_codex_daybreak_args)
+    done < <(agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}")
 
     # _run_reaped puts codex in its own process group and SIGKILLs
     # the group after codex exits, so surviving children (MCP
@@ -77,9 +86,11 @@ agent_interactive_run() {
         effort_args=(-c "model_reasoning_effort=\"${CODEX_EFFORT}\"")
     fi
     local daybreak_args=() daybreak_arg
+    agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}" \
+        >/dev/null || return 1
     while IFS= read -r daybreak_arg; do
         daybreak_args+=("$daybreak_arg")
-    done < <(agent_codex_daybreak_args)
+    done < <(agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}")
 
     if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
         printf 'Profile prompt is available at %s\n' "$prompt_file"
@@ -91,6 +102,31 @@ agent_interactive_run() {
         --skip-git-repo-check \
         "${effort_args[@]+"${effort_args[@]}"}" \
         "${daybreak_args[@]+"${daybreak_args[@]}"}"
+}
+
+# Issue the bounded, harmless provider probe and retain its JSONL stream.
+# Args: <model> <output_log>
+agent_probe() {
+    local model="$1" output_log="$2"
+    local effort_args=()
+    if [ -n "${CODEX_EFFORT:-}" ]; then
+        effort_args=(-c "model_reasoning_effort=\"${CODEX_EFFORT}\"")
+    fi
+    local access_args=() access_arg
+    agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}" \
+        >/dev/null || return 1
+    while IFS= read -r access_arg; do
+        access_args+=("$access_arg")
+    done < <(agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}")
+
+    _run_reaped "$output_log" codex exec \
+        --dangerously-bypass-approvals-and-sandbox \
+        -m "$model" \
+        --json \
+        --skip-git-repo-check \
+        "${effort_args[@]+"${effort_args[@]}"}" \
+        "${access_args[@]+"${access_args[@]}"}" \
+        "Reply with OK only."
 }
 
 # Write agent-specific settings and authenticate.
@@ -263,6 +299,132 @@ agent_detect_fatal() {
     fi
 }
 
+# Emit one privacy-bounded terminal provider failure, or no output when the
+# invocation has no provider failure evidence.
+# Args: <logfile> <exit_code>
+agent_failure_evidence() {
+    local logfile="$1" exit_code="${2:-0}"
+    local auth_json="${CODEX_AUTH_JSON:-${HOME}/.codex/auth.json}"
+    local events terminal selected source message masked identifiers sessions evidence
+
+    events=$(jq -sR -c '[splits("\n") | fromjson?]' "$logfile" \
+        2>/dev/null || printf '[]')
+    terminal=$(jq -c '
+        [to_entries[]
+         | select(.value.type == "turn.failed"
+                  or .value.type == "error"
+                  or .value.type == "turn.completed")]
+        | last // empty
+    ' <<< "$events" 2>/dev/null || true)
+    selected=$(jq -c '
+        select(.value.type == "turn.failed" or .value.type == "error")
+    ' <<< "$terminal" 2>/dev/null || true)
+
+    if [ -n "$selected" ]; then
+        source=$(jq -r '.value.type' <<< "$selected")
+        message=$(jq -r '
+            .value
+            | if (.error | type) == "object"
+                 and (.error.message | type) == "string"
+              then .error.message
+              elif (.error | type) == "string"
+              then .error
+              elif (.message | type) == "string"
+              then .message
+              else "provider error"
+              end
+        ' <<< "$selected")
+        masked=$(_provider_mask_text "$message" "$auth_json")
+        identifiers=$(_provider_identifier_entries \
+            "$(jq -c '.value' <<< "$selected")" "$source" "$auth_json")
+        sessions=$(jq -c --argjson terminal "$(jq '.key' <<< "$selected")" '
+            reduce ([to_entries[]
+                     | select(.key < $terminal
+                              and .value.type == "thread.started")
+                     | .value.thread_id
+                     | select(type == "string"
+                              and length > 0 and length <= 200
+                              and (test("[[:cntrl:]]") | not))] | .[]) as $id
+                ([]; if index($id) == null then . + [$id] else . end)
+        ' <<< "$events")
+
+        evidence=$(jq -cn \
+            --arg schema "swarm-core.provider-failure/v1" \
+            --arg source "$source" \
+            --arg message "$masked" \
+            --argjson event "$(jq -c '.value' <<< "$selected")" \
+            --argjson sessions "$sessions" \
+            --argjson identifiers "$identifiers" '
+          {
+            schema: $schema,
+            source: $source,
+            message: $message,
+            http_status:
+              ($event.error.http_status // $event.error.status
+               // $event.http_status // $event.status // null),
+            provider_code:
+              ($event.error.code // $event.provider_code
+               // $event.code // null),
+            provider_session_ids: $sessions,
+            identifiers: $identifiers
+          }
+        ')
+        _provider_project_evidence "$evidence" "$auth_json"
+        return
+    fi
+
+    # Successful calls and generic process exits do not become provider
+    # evidence, regardless of incidental warnings in stderr.
+    if [ "$exit_code" -eq 0 ] || jq -e \
+            'any(.[]; .type == "turn.completed")' \
+            <<< "$events" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local stderr_capture stderr_line stderr_identifiers secrets
+    stderr_capture=$(head -c 1048576 "${logfile}.err" 2>/dev/null || true)
+    stderr_line=$(grep -i \
+        'error\|fatal\|unauthorized\|rate.limit\|too many requests\|quota\|service unavailable\|gateway' \
+        <<< "$stderr_capture" | head -1 || true)
+    [ -n "$stderr_line" ] || return 0
+
+    masked=$(_provider_mask_text "$stderr_line" "$auth_json")
+    secrets=$(_provider_secret_values "$auth_json")
+    stderr_identifiers=$(jq -cn \
+        --arg capture "$stderr_capture" \
+        --argjson secrets "$secrets" '
+      def token_shaped:
+        test("(?i)^(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})$");
+      [
+        $capture
+        | scan("(?i)(x-request-id|request[ _-]?id|trace[ _-]?id|cf-ray)[[:space:]]*[:=][[:space:]]*([^,;[:space:]]+)")
+        | .[0] as $key
+        | .[1] as $value
+        | select($value | length > 0 and length <= 200)
+        | select($value | test("[[:cntrl:]]") | not)
+        | ({key: $key, path: "$stderr", source: "stderr"}
+           + if (($secrets | index($value)) != null or ($value | token_shaped))
+             then {omitted: "credential_like"}
+             else {value: $value}
+             end)
+      ]
+    ')
+    evidence=$(jq -cn \
+        --arg message "$masked" \
+        --argjson identifiers "$stderr_identifiers" '
+      {
+        schema: "swarm-core.provider-failure/v1",
+        source: "stderr",
+        message: $message,
+        http_status: null,
+        provider_code: null,
+        provider_session_ids: [],
+        identifiers: $identifiers
+      }
+    ')
+    _provider_project_evidence "$evidence" "$auth_json"
+}
+
 # Detect retriable errors.
 # Returns non-empty string if the error is retriable, empty if fatal.
 # Args: <logfile> <exit_code>
@@ -292,18 +454,15 @@ agent_is_retriable() {
     return 0
 }
 
-# Map effort to Codex config override.
-# Args: <effort>
+# Map effort and the explicit access program to container environment.
+# Args: <effort> [access_program]
 agent_docker_env() {
-    local effort="${1:-}"
+    local effort="${1:-}" access_program="${2:-}"
+    agent_codex_daybreak_args "$access_program" >/dev/null || return 1
     if [ -n "$effort" ]; then
         printf -- '-e\nCODEX_EFFORT=%s\n' "$effort"
     fi
-    if [ "${CODEX_DAYBREAK:-}" = "1" ]; then
-        printf -- '-e\nCODEX_DAYBREAK=1\n'
-    else
-        printf -- '-e\nCODEX_DAYBREAK=0\n'
-    fi
+    printf -- '-e\nSWARM_ACCESS_PROGRAM=%s\n' "$access_program"
 }
 
 # Resolve auth credentials and emit Docker flags.

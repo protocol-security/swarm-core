@@ -1578,6 +1578,361 @@ assert_eq "harness logs the parked ref name" \
 
 # ============================================================
 echo ""
+echo "=== 22. Provider failure evidence persistence ==="
+
+# Load only the append function so this unit test keeps the harness's
+# top-level clone/session loop out of process.  The temporary fallback
+# makes the RED failure a missing append side effect rather than a
+# command-not-found error.
+HARNESS_STATE_BODY=$(
+    awk '
+        /^harness_set_provider_evidence_state\(\) \{/ { copy=1 }
+        copy { print }
+        copy && /^\}/ { exit }
+    ' "$HARNESS_FILE"
+)
+eval "$HARNESS_STATE_BODY"
+
+HARNESS_APPEND_BODY=$(
+    awk '
+        /^harness_append_provider_failure\(\) \{/ { copy=1 }
+        copy { print }
+        copy && /^\}/ { exit }
+    ' "$HARNESS_FILE"
+)
+eval "$HARNESS_APPEND_BODY"
+if ! type -t harness_append_provider_failure >/dev/null; then
+    harness_append_provider_failure() { return 127; }
+fi
+
+source "$TESTS_DIR/../lib/drivers/fake.sh"
+PROVIDER_FIXTURE="$TMPDIR/provider-failure.jsonl"
+cat > "$PROVIDER_FIXTURE" <<'EOF'
+{"schema":"swarm-core.provider-failure/v1","source":"turn.failed","message":"provider overloaded","http_status":503,"provider_code":"overloaded","provider_session_ids":["session-safe"],"identifiers":["request-safe"],"prompt":"PROHIBITED_PROMPT","raw_event":{"prompt":"PROHIBITED_RAW"}}
+EOF
+
+AGENT_ID=fixture-agent
+SESSION_SEQUENCE=7
+SWARM_DRIVER=fake
+SWARM_MODEL=fake-model
+PROVIDER_ROWS="$TMPDIR/agent_logs/provider_failures_${AGENT_ID}.jsonl"
+mkdir -p "$TMPDIR/agent_logs"
+(
+    cd "$TMPDIR"
+    SWARM_FAKE_PROVIDER_FAILURE_FILE="$PROVIDER_FIXTURE" \
+        harness_append_provider_failure ignored.log 42 rate_limited 0 || true
+    SWARM_FAKE_PROVIDER_FAILURE_FILE="$PROVIDER_FIXTURE" \
+        harness_append_provider_failure ignored.log 43 transient 1 || true
+    SWARM_FAKE_PROVIDER_FAILURE_FILE="$PROVIDER_FIXTURE" \
+        harness_append_provider_failure ignored.log 44 fatal 2 || true
+)
+
+assert_eq "three provider failures append three rows" "3" \
+    "$(wc -l < "$PROVIDER_ROWS" 2>/dev/null || echo 0)"
+assert_eq "failed retry rows preserve retry and exit-code order" \
+    '[[0,42],[1,43],[2,44]]' \
+    "$(jq -sc 'map([.retry_index, .cli_exit_code])' \
+        "$PROVIDER_ROWS" 2>/dev/null || echo '[]')"
+assert_eq "retry hints project to the persistence enum" \
+    '["rate_limited","transient",null]' \
+    "$(jq -sc 'map(.retry_hint)' "$PROVIDER_ROWS" \
+        2>/dev/null || echo '[]')"
+
+# A successful retry has no terminal provider failure to append.
+assert_eq "successful retry adds no provider failure row" "3" \
+    "$(wc -l < "$PROVIDER_ROWS" 2>/dev/null || echo 0)"
+
+rm -f "$PROVIDER_ROWS"
+(
+    cd "$TMPDIR"
+    SWARM_FAKE_PROVIDER_FAILURE_FILE="$PROVIDER_FIXTURE" \
+        harness_append_provider_failure ignored.log 78 fatal 0 || true
+)
+assert_eq "unrecoverable first fatal appends one row" "1" \
+    "$(wc -l < "$PROVIDER_ROWS" 2>/dev/null || echo 0)"
+
+rm -f "$PROVIDER_ROWS"
+(
+    cd "$TMPDIR"
+    unset SWARM_FAKE_PROVIDER_FAILURE_FILE
+    harness_append_provider_failure zero-token.log 9 zero_tokens 0 || true
+)
+assert_eq "zero-token generic exit without provider event appends no row" \
+    "0" "$([ -f "$PROVIDER_ROWS" ] && wc -l < "$PROVIDER_ROWS" || printf '0\n')"
+
+rm -f "$PROVIDER_ROWS"
+(
+    cd "$TMPDIR"
+    SWARM_FAKE_PROVIDER_FAILURE_FILE="$PROVIDER_FIXTURE" \
+        harness_append_provider_failure ignored.log 78 fatal 0 || true
+)
+assert_eq "persisted row owns harness metadata and excludes raw input" "true" \
+    "$(jq -sc '
+        length == 1
+        and (.[0] | .schema == "swarm-core.provider-failure/v1"
+            and .agent == "fixture-agent"
+            and .session_sequence == 7
+            and .retry_index == 0
+            and .driver == "fake"
+            and .model == "fake-model"
+            and .cli_exit_code == 78
+            and .retry_hint == null
+            and (.observed_at | type == "string" and length > 0)
+            and (has("prompt") | not)
+            and (has("raw_event") | not))
+    ' "$PROVIDER_ROWS" 2>/dev/null || echo false)"
+
+# A failed atomic publish must report failure without damaging the existing
+# evidence stream or leaking the unpublished temporary file.
+PROVIDER_ROWS_BASELINE="$TMPDIR/provider-rows-baseline.jsonl"
+cp "$PROVIDER_ROWS" "$PROVIDER_ROWS_BASELINE"
+mv() {
+    case "${*: -1}" in
+        *provider_failures_*.jsonl) return 73 ;;
+        *) command mv "$@" ;;
+    esac
+}
+if (
+    cd "$TMPDIR"
+    SWARM_FAKE_PROVIDER_FAILURE_FILE="$PROVIDER_FIXTURE" \
+        harness_append_provider_failure ignored.log 79 transient 9
+); then
+    ATOMIC_PUBLISH_STATUS=0
+else
+    ATOMIC_PUBLISH_STATUS=$?
+fi
+unset -f mv
+assert_eq "atomic publish failure returns nonzero" "nonzero" \
+    "$([ "$ATOMIC_PUBLISH_STATUS" -ne 0 ] && echo nonzero || echo zero)"
+assert_eq "atomic publish failure leaves existing evidence byte-for-byte unchanged" \
+    "unchanged" \
+    "$(cmp -s "$PROVIDER_ROWS_BASELINE" "$PROVIDER_ROWS" \
+        && echo unchanged || echo changed)"
+assert_eq "atomic publish failure removes unpublished temporary evidence" "0" \
+    "$(find "$TMPDIR/agent_logs" -maxdepth 1 -type f \
+        -name '.provider-failures-*' | wc -l | tr -d ' ')"
+assert_eq "atomic publish failure leaves export-visible pending state" \
+    "pending" \
+    "$(cat "$TMPDIR/agent_logs/provider_failures_${AGENT_ID}.state" \
+        2>/dev/null || echo missing)"
+
+# A producer must never publish a clean stream the bounded exporter rejects.
+# Fill with valid rows whose keys differ from the attempted append.
+FILLER_ROW="$TMPDIR/provider-filler-row"
+jq -c '.session_sequence = 1 | .retry_index = 1' \
+    "$PROVIDER_ROWS_BASELINE" > "$FILLER_ROW"
+: > "$PROVIDER_ROWS"
+FILLER_SIZE=$(wc -c < "$FILLER_ROW")
+while [ $(( $(wc -c < "$PROVIDER_ROWS") + FILLER_SIZE )) \
+        -le 1048576 ]; do
+    cat "$FILLER_ROW" >> "$PROVIDER_ROWS"
+done
+cp "$PROVIDER_ROWS" "$PROVIDER_ROWS_BASELINE"
+if (
+    cd "$TMPDIR"
+    SWARM_FAKE_PROVIDER_FAILURE_FILE="$PROVIDER_FIXTURE" \
+        harness_append_provider_failure ignored.log 81 transient 9
+); then
+    OVERSIZED_PUBLISH_STATUS=0
+else
+    OVERSIZED_PUBLISH_STATUS=$?
+fi
+assert_eq "an append exceeding the export bound returns nonzero" "nonzero" \
+    "$([ "$OVERSIZED_PUBLISH_STATUS" -ne 0 ] && echo nonzero || echo zero)"
+assert_eq "an oversized append leaves the prior stream unchanged" "unchanged" \
+    "$(cmp -s "$PROVIDER_ROWS_BASELINE" "$PROVIDER_ROWS" \
+        && echo unchanged || echo changed)"
+assert_eq "an oversized append remains export-visible pending" "pending" \
+    "$(cat "$TMPDIR/agent_logs/provider_failures_${AGENT_ID}.state" \
+        2>/dev/null || echo missing)"
+
+# A malformed extractor input is a persistence failure, not an absence of
+# evidence, and must not alter evidence that was already safely published.
+rm -f "$TMPDIR/agent_logs"/.provider-failures-*
+MALFORMED_PROVIDER_FIXTURE="$TMPDIR/provider-failure-malformed.jsonl"
+printf '%s\n' '{"schema":"swarm-core.provider-failure/v1"' \
+    > "$MALFORMED_PROVIDER_FIXTURE"
+if (
+    cd "$TMPDIR"
+    SWARM_FAKE_PROVIDER_FAILURE_FILE="$MALFORMED_PROVIDER_FIXTURE" \
+        harness_append_provider_failure ignored.log 80 transient 10
+); then
+    MALFORMED_EXTRACTOR_STATUS=0
+else
+    MALFORMED_EXTRACTOR_STATUS=$?
+fi
+assert_eq "malformed provider evidence returns nonzero" "nonzero" \
+    "$([ "$MALFORMED_EXTRACTOR_STATUS" -ne 0 ] && echo nonzero || echo zero)"
+assert_eq "malformed provider evidence leaves existing file byte-for-byte unchanged" \
+    "unchanged" \
+    "$(cmp -s "$PROVIDER_ROWS_BASELINE" "$PROVIDER_ROWS" \
+        && echo unchanged || echo changed)"
+assert_eq "malformed evidence leaves export-visible pending state" \
+    "pending" \
+    "$(cat "$TMPDIR/agent_logs/provider_failures_${AGENT_ID}.state" \
+        2>/dev/null || echo missing)"
+
+# ============================================================
+echo ""
+echo "=== 23. Once-only cut-short stats accounting ==="
+
+# Exercise the harness's stats boundary directly.  A temporary fallback keeps
+# this RED test diagnostic while record_session_stats does not exist yet.
+MARK_CUT_SHORT_BODY=$(
+    awk '
+        /^_mark_pending_stats_cut_short\(\) \{/ { copy=1 }
+        copy { print }
+        copy && /^\}/ { exit }
+    ' "$HARNESS_FILE"
+)
+eval "$MARK_CUT_SHORT_BODY"
+RECORD_STATS_BODY=$(
+    awk '
+        /^record_session_stats\(\) \{/ { copy=1 }
+        copy { print }
+        copy && /^\}/ { exit }
+    ' "$HARNESS_FILE"
+)
+eval "$RECORD_STATS_BODY"
+if ! type -t record_session_stats >/dev/null; then
+    record_session_stats() { :; }
+fi
+
+STATS_FILE="$TMPDIR/cut-short-stats.tsv"
+agent_extract_stats() {
+    case "$1" in
+        *partial*) printf '0.0025\t120\t30\t400\t0\t700\t650\t1\n' ;;
+        *zero*)    printf '0\t0\t0\t0\t0\t0\t0\t0\n' ;;
+        *)         printf '0.004\t200\t50\t600\t0\t900\t800\t2\n' ;;
+    esac
+}
+
+: > "$STATS_FILE"
+record_session_stats normal.log 900 0
+assert_eq "normal completion writes ten columns with cut_short=0" \
+    $'0.004\t200\t50\t600\t0\t900\t800\t2\t0' \
+    "$(cut -f2- "$STATS_FILE" 2>/dev/null || true)"
+
+: > "$STATS_FILE"
+record_session_stats partial.log 700 1
+assert_eq "cut-short completion preserves partial usage in one row" \
+    $'0.0025\t120\t30\t400\t0\t700\t650\t1\t1' \
+    "$(cut -f2- "$STATS_FILE" 2>/dev/null || true)"
+assert_eq "cut-short completion writes exactly one row" "1" \
+    "$(wc -l < "$STATS_FILE" | tr -d ' ')"
+
+: > "$STATS_FILE"
+record_session_stats zero.log 350 1
+assert_eq "cut short before usage writes one zero-usage row" \
+    $'0\t0\t0\t0\t0\t350\t350\t0\t1' \
+    "$(cut -f2- "$STATS_FILE" 2>/dev/null || true)"
+assert_eq "cut short before usage writes exactly one row" "1" \
+    "$(wc -l < "$STATS_FILE" | tr -d ' ')"
+
+: > "$STATS_FILE"
+record_session_stats retry.log 400 0
+record_session_stats fatal.log 500 0
+assert_eq "retry and ordinary fatal completion remain not cut short" \
+    $'0\n0' "$(cut -f10 "$STATS_FILE" 2>/dev/null || true)"
+
+: > "$STATS_FILE"
+SWARM_PRICE_INPUT=2
+SWARM_PRICE_OUTPUT=4
+SWARM_PRICE_CACHED=0.5
+record_session_stats configured-pricing.log 900 0
+assert_eq "configured pricing uses portable token arithmetic" "0.000900" \
+    "$(cut -f2 "$STATS_FILE" 2>/dev/null || true)"
+unset SWARM_PRICE_INPUT SWARM_PRICE_OUTPUT SWARM_PRICE_CACHED
+
+: > "$STATS_FILE"
+(
+    _CURRENT_STATS_LOGFILE=append-race.log
+    _CURRENT_STATS_RECORDED=false
+    _CURRENT_RUN_START=$SECONDS
+    _stats_test_signalled=false
+    _on_signal() {
+        record_session_stats append-race.log 900 1
+    }
+    printf() {
+        builtin printf "$@"
+        if [ "$#" -eq 2 ] && [ "$1" = '%s\n' ] \
+                && ! $_stats_test_signalled; then
+            _stats_test_signalled=true
+            kill -TERM "$BASHPID"
+        fi
+    }
+    record_session_stats append-race.log 900 0
+    builtin printf '%s\n' "$_CURRENT_STATS_RECORDED" \
+        > "$TMPDIR/append-race-recorded"
+)
+assert_eq "signal deferred by stats append corrects the written row" "1" \
+    "$(cut -f10 "$STATS_FILE" 2>/dev/null || true)"
+assert_eq "deferred append signal leaves exactly one stats row" "1" \
+    "$(wc -l < "$STATS_FILE" | tr -d ' ')"
+assert_eq "corrected append row sets the once-only guard" "true" \
+    "$(cat "$TMPDIR/append-race-recorded" 2>/dev/null || true)"
+
+: > "$STATS_FILE"
+(
+    _CURRENT_STATS_LOGFILE=append-retry.log
+    _CURRENT_STATS_RECORDED=false
+    _CURRENT_RUN_START=$SECONDS
+    _stats_test_signalled=false
+    _stats_signal_rc=0
+    _on_signal() {
+        record_session_stats append-retry.log 900 1 \
+            || _stats_signal_rc=$?
+    }
+    cp() { return 1; }
+    printf() {
+        builtin printf "$@"
+        if [ "$#" -eq 2 ] && [ "$1" = '%s\n' ] \
+                && ! $_stats_test_signalled; then
+            _stats_test_signalled=true
+            kill -TERM "$BASHPID"
+        fi
+    }
+    record_session_stats append-retry.log 900 0
+    unset -f cp printf
+    record_session_stats append-retry.log 900 1
+    printf '%s\t%s\n' "$_stats_signal_rc" "$_CURRENT_STATS_RECORDED" \
+        > "$TMPDIR/append-retry-state"
+)
+assert_eq "failed correction reports failure to signal handler" "1" \
+    "$(cut -f1 "$TMPDIR/append-retry-state" 2>/dev/null || true)"
+assert_eq "signal retry corrects the pending row without duplication" "1" \
+    "$(wc -l < "$STATS_FILE" | tr -d ' ')"
+assert_eq "signal retry marks the pending row cut short" "1" \
+    "$(cut -f10 "$STATS_FILE" 2>/dev/null || true)"
+assert_eq "signal retry sets the guard only after correction" "true" \
+    "$(cut -f2 "$TMPDIR/append-retry-state" 2>/dev/null || true)"
+
+: > "$STATS_FILE"
+(
+    _CURRENT_STATS_LOGFILE=guard-race.log
+    _CURRENT_STATS_RECORDED=false
+    _CURRENT_RUN_START=$SECONDS
+    _stats_restore_signalled=false
+    _on_signal() {
+        record_session_stats guard-race.log 900 1
+    }
+    trap() {
+        builtin trap "$@"
+        if [ "${1:-}" = "_on_signal TERM" ] \
+                && ! $_stats_restore_signalled; then
+            _stats_restore_signalled=true
+            kill -TERM "$BASHPID"
+        fi
+    }
+    record_session_stats guard-race.log 900 0
+)
+assert_eq "signal between handler restore and guard commit corrects row" "1" \
+    "$(cut -f10 "$STATS_FILE" 2>/dev/null || true)"
+assert_eq "handler-restore race leaves exactly one stats row" "1" \
+    "$(wc -l < "$STATS_FILE" | tr -d ' ')"
+
+# ============================================================
+echo ""
 echo "==============================="
 echo "  ${PASS} passed, ${FAIL} failed"
 echo "==============================="

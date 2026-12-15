@@ -154,6 +154,17 @@ ENVIRONMENT VARIABLES
     SWARM_CONFIG
         Path to swarmfile (or place swarm.json in repo root).
 
+    SWARM_IMAGE_ID
+        Reuse exactly one local immutable image ID of the form
+        'sha256:' followed by 64 lowercase hexadecimal digits. The ID and its
+        swarm-core.drivers label must exactly match the sorted, comma-separated
+        set of every driver requested by the swarmfile. A missing image, an
+        abbreviated or differently resolved ID, or a label mismatch fails
+        closed: swarm does not use a tag or rebuild. New engagements persist
+        the validated ID so cleanup and evidence export use that image even if
+        the lifecycle tag changes. State written by older releases remains
+        compatible.
+
     SWARM_TITLE
         Dashboard title override.
 
@@ -258,6 +269,10 @@ CONFIG FILE FIELDS
 
     driver (values: driver name)
         Agent driver override (default: top-level or claude-code).
+
+    access_program (value: daybreak_blue)
+        Explicit access program. Accepted only by the codex-cli driver; every
+        other value and driver is rejected.
 
     Effort values are driver-dependent:
 
@@ -883,10 +898,12 @@ POST-PROCESSING
     interfere with the harvested branches.
 
     post_process also accepts base_url, api_key, auth_token, auth, tag, driver,
-    and max_idle -- same fields as per-group agents -- to route post-processing
-    through a different provider or credential. max_idle controls how many
-    consecutive sessions with no commits before the post-processor exits. When
-    omitted it inherits the top-level max_idle (default: '3').
+    access_program, and max_idle -- the same fields as per-group agents -- to
+    route post-processing through a different provider or credential.
+    access_program accepts only daybreak_blue with the codex-cli driver.
+    max_idle controls how many consecutive sessions with no commits before the
+    post-processor exits. When omitted it inherits the top-level max_idle
+    (default: '3').
 
     post_process.setup overrides the setup script for the post-process pass: a
     path runs that script, false or '""' skips setup (so a heavy top-level
@@ -1004,10 +1021,11 @@ AUTH MODES
     The auth file is bind-mounted read-only into containers. Override the path
     with CODEX_AUTH_JSON=/path/to/auth.json.
 
-    Set CODEX_DAYBREAK=1 on the host to enable Daybreak for Codex agents and
-    interactive sessions. The driver forwards the opt-in to their containers
-    and invokes Codex with '-c daybreak=true'. The selected account and model
-    must be eligible for Daybreak; setting this variable grants no access.
+    To opt an eligible account and model into Daybreak, set
+    '"access_program": "daybreak_blue"' on that Codex agent, interactive, or
+    post-process profile. Codex accepts no other value, and no other driver
+    accepts access_program. The setting grants no access. CODEX_DAYBREAK has
+    been removed and has no effect; profile data is the only opt-in.
 
   Pi
 
@@ -1199,6 +1217,14 @@ COST TRACKING
 
     Stats collected per session inside each container
     (agent_logs/stats_agent_*.tsv), read on demand.
+
+    Each new row has ten tab-separated columns: Unix timestamp, cost, input
+    tokens, output tokens, cache-read tokens, cache-creation tokens, duration
+    in milliseconds, API duration in milliseconds, turns, and cut_short.
+    cut_short is 1 when a signal interrupted the session before normal
+    accounting, otherwise 0. Readers continue to accept legacy nine-column
+    rows and treat their cut_short as 0. 'swarm costs --json' reports
+    cut_short_sessions for each agent and for the total.
 
     Dashboard columns:
 
@@ -1842,6 +1868,8 @@ CONTROL INTERFACE A program that drives engagements (a CI job, a scheduler)
         swarm control --interface swarm-core.control/v1 start
         swarm control --interface swarm-core.control/v1 wait
         swarm control --interface swarm-core.control/v1 cleanup
+        swarm control --interface swarm-core.control/v1 probe --profiles FILE
+        swarm control --interface swarm-core.control/v1 export-evidence
 
   Commands
 
@@ -1864,6 +1892,119 @@ CONTROL INTERFACE A program that drives engagements (a CI job, a scheduler)
     interactive commands exit with "docker run"'s, which is the session's. v1
     does not tell failures apart: a program reads observe before it decides
     what to do next. status and logs are for people, and not part of v1.
+
+    probe takes exactly '--profiles FILE'. FILE is a JSON array with 1 to 64
+    entries. Each entry is an object containing only:
+
+        driver          required nonempty printable string, at most 64
+                        characters; begins with an alphanumeric character and
+                        otherwise contains only alphanumerics, '.', '_' or '-'
+        model           required nonempty printable string, at most 256
+                        characters
+        auth            required nonempty printable string, at most 64
+                        characters; passed to the selected driver's existing
+                        auth semantics, including default or automatic
+                        fallback where that driver supports it
+        effort          optional nonempty printable string, at most 64
+                        characters; passed to the selected driver
+        access_program  optional nonempty printable string, at most 64
+                        characters; only "daybreak_blue", and only with
+                        driver "codex-cli"
+
+    No other keys are accepted. Missing optional fields normalize to null.
+    Exact normalized duplicates are checked once; distinct profiles and their
+    results retain first-seen order. The probe builds or strictly reuses one
+    image whose swarm-core.drivers label is the sorted, comma-separated set of
+    all requested drivers. Each profile runs in a separate removed container
+    with the fixed prompt "Reply with OK only." It creates no engagement,
+    target mirror, workspace volume, or agent state.
+
+    Success atomically prints one compact JSON document:
+
+        {"schema":"swarm-core.probe/v1",
+         "image_id":"sha256:<64 lowercase hexadecimal digits>",
+         "results":[{
+           "result":"success|failure|not_probed",
+           "driver":"<driver>","model":"<model>",
+           "effort":null|"<effort>",
+           "access_program":null|"daybreak_blue",
+           "cli_version":"<bounded version>",
+           "provider_session_ids":["<bounded id>",...],
+           "failure":null|<swarm-core.provider-failure/v1 object>
+         },...]}
+
+    Every result has exactly the keys shown. cli_version is a nonempty
+    printable string of at most 200 characters. provider_session_ids has at
+    most 64 IDs; each is nonempty, at most 200 characters, begins with an
+    alphanumeric character, and otherwise contains only alphanumerics, '.',
+    '_', ':' or '-'.
+    Profiles with `"probe":false` still contribute their driver to the
+    immutable image but produce `not_probed` without invoking that provider.
+    This lets a caller preflight supported providers while preserving the
+    complete runtime driver set for exact-image reuse.
+
+    A success result has null failure. A failure result has a base
+    swarm-core.provider-failure/v1 object with exactly these keys:
+
+        schema                "swarm-core.provider-failure/v1"
+        source                "turn.failed", "error", "provider_error",
+                              "stderr", or "provider_retry_exhaustion"
+        message               nonempty printable string, at most 16,384
+                              characters
+        http_status           null or an integer from 100 through 599
+        provider_code         null or a nonempty printable string, at most 200
+                              characters
+        provider_session_ids  array of at most 64 nonempty printable IDs, each
+                              at most 200 characters, beginning with an
+                              alphanumeric and otherwise containing only
+                              alphanumerics, '.', '_', ':' or '-'
+        identifiers           array of at most 256 identifier objects
+
+    Each identifier has exactly {key,path,source,value}, where key and path
+    are nonempty printable strings of at most 200 characters, source is a
+    nonempty printable string of at most 50 characters, and value is a
+    nonempty printable string of at most 200 characters. A credential-like
+    value uses exactly {key,path,source,omitted}, with omitted equal to
+    "credential_like". The result's provider_session_ids equal the failure's.
+    These are the provider-owned base fields. Durable export rows use the same
+    schema and add the harness-owned fields documented below.
+
+    Invalid profiles, unavailable credentials or drivers, image build or
+    exact-image failures, provider projection failures, and malformed results
+    exit nonzero. They print no partial JSON.
+
+    export-evidence takes no arguments. It finds the current engagement from
+    its state, verifies the recorded Docker daemon and engagement token, and
+    accepts each workload only from its uniquely owned container/workspace
+    pair or, after the container is removed, its uniquely owned labelled
+    workspace volume. It uses the persisted immutable image ID when present
+    and fails if that image is unavailable or resolves differently. Numbered
+    agents are emitted in numeric order, followed by post; each agent's rows
+    are ordered by session_sequence and retry_index.
+
+    Each exported row is one compact swarm-core.provider-failure/v1 object.
+    The harness adds agent (the numbered ID or "post"), session_sequence
+    (integer 1 through 2,147,483,647), retry_index (integer 0 through
+    2,147,483,647), observed_at (UTC YYYY-MM-DDTHH:MM:SSZ), driver and model
+    (nonempty printable strings of at most 200 characters), cli_exit_code
+    (integer 0 through 255), and retry_hint (null, "rate_limited", or
+    "transient"). Export accepts at most 128 identifiers and requires the at
+    most 64 provider_session_ids to be unique. It writes a durable row before
+    a provider retry can replace that terminal failure's raw session log.
+    Each workload's durable stream is capped at 1 MiB; an append that would
+    exceed the cap leaves evidence pending and stops provider work rather than
+    publish a clean stream the exporter cannot read. Rows retain every bounded
+    request or trace identifier in input order. Credentials, raw prompts,
+    responses, tool output, reasoning, full provider events, successful calls,
+    signal-only events, and generic process exits are never evidence.
+
+    export-evidence validates every source, owner, row, and unique invocation
+    key before writing stdout. A missing or ambiguous workload source, or
+    foreign, changing, unsafe, oversized, malformed, or duplicate evidence,
+    fails the whole export with no partial rows. An owned workload with no
+    provider-failure file or with no rows is valid; if no owned workload has
+    rows, the command succeeds with empty stdout. It changes no engagement
+    data.
 
     Queries change nothing. No file, directory, lock, container, volume, image,
     Git object or ref, Docker context or Docker configuration is created,

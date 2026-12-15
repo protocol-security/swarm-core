@@ -11,6 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     openssh-client \
     && rm -rf /var/lib/apt/lists/*
+COPY lib/evidence-reader.c /tmp/evidence-reader.c
+RUN clang -std=c11 -O2 -Wall -Wextra -Werror \
+    /tmp/evidence-reader.c -o /usr/local/bin/swarm-evidence-reader \
+    && rm /tmp/evidence-reader.c
+
 
 # Claude Code refuses --dangerously-skip-permissions as root.
 RUN useradd -m -s /bin/bash agent \
@@ -22,6 +27,7 @@ USER agent
 # Comma-separated list of drivers whose CLIs should be installed.
 # swarm derives this from the config and passes it as --build-arg.
 ARG SWARM_AGENTS=claude-code
+LABEL swarm-core.drivers="${SWARM_AGENTS}"
 
 # --- Claude Code CLI (default) ---
 ARG CLAUDE_CODE_VERSION=
@@ -77,6 +83,7 @@ COPY --chmod=755 lib/interactive.sh /interactive.sh
 COPY --chmod=755 lib/signing.sh /signing.sh
 COPY --chmod=755 lib/submodules.sh /submodules.sh
 COPY --chmod=755 lib/activity-filter.sh /activity-filter.sh
+COPY --chmod=755 lib/probe.sh /probe.sh
 COPY --chmod=755 lib/target-checkout.sh /usr/local/bin/swarm-target-checkout
 COPY --chmod=644 lib/agent-system-prompt /agent-system-prompt
 COPY --chmod=644 VERSION /swarm-version

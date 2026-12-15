@@ -182,13 +182,15 @@ agent_is_retriable() {
 }
 
 # Map generic config to agent-specific Docker env vars.
-# Args: <effort>
+# Args: <effort> [access_program]
 # Prints -e flags for docker run (one flag per line).
 agent_docker_env() {
     local effort="${1:-}"
+    _agent_access_program_none "${2:-}" || return 1
     if [ -n "$effort" ]; then
         printf -- '-e\nCLAUDE_CODE_EFFORT_LEVEL=%s\n' "$effort"
     fi
+    printf -- '-e\nSWARM_ACCESS_PROGRAM=\n'
 }
 
 # Resolve auth credentials and emit Docker -e flags.

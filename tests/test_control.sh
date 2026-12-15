@@ -334,6 +334,9 @@ assert_eq "--help exits 0" "0" "$rc"
 assert_eq "with the grammar on stdout" "true" \
     "$(grep -qF -- "--interface ${IFACE} COMMAND" "$TMPDIR/out" \
         && echo true || echo false)"
+assert_eq "with export-evidence in the v1 actions" "true" \
+    "$(grep -qF -- "export-evidence" "$TMPDIR/out" \
+        && echo true || echo false)"
 rc=$(ctl)
 usage_err "no argument" usage "$rc"
 rc=$(ctl observe)
@@ -360,6 +363,14 @@ rc=$(ctl version extra)
 usage_err "version takes no argument" usage "$rc"
 rc=$(ctl --interface "$IFACE" version extra)
 usage_err "version (with the interface) takes no argument" usage "$rc"
+rc=$(ctl --interface "$IFACE" probe)
+usage_err "probe requires --profiles FILE" usage "$rc"
+rc=$(ctl --interface "$IFACE" probe --profiles)
+usage_err "probe requires a profiles value" usage "$rc"
+rc=$(ctl --interface "$IFACE" probe --profiles x extra)
+usage_err "probe rejects trailing arguments" usage "$rc"
+rc=$(ctl --interface "$IFACE" export-evidence extra)
+usage_err "export-evidence takes no argument" usage "$rc"
 
 echo ""
 echo "=== 2. version ==="
@@ -423,7 +434,7 @@ E="$TMPDIR/engine"
 mkdir -p "$E/bin" "$E/libexec"
 cp -R "$REPO_ROOT/lib" "$REPO_ROOT/VERSION" "$E/"
 cp "$REPO_ROOT/libexec/control" "$E/libexec/"
-for s in bin/swarm libexec/harvest; do
+for s in bin/swarm libexec/harvest libexec/probe libexec/evidence; do
     cat > "$E/$s" <<'EOF'
 #!/bin/bash
 {
@@ -452,7 +463,7 @@ D=$(cd -P "$D" && pwd -P)
 PROBE_OUT="$TMPDIR/probe"
 export PROBE_OUT
 for c in start stop wait post-process retire cleanup interactive chat \
-        shell harvest; do
+        shell harvest probe; do
     rm -f "$PROBE_OUT"
     rc=0
     printf 'line on stdin\n' | (cd "$D" && CTL_MARKER=m-$c PROBE_STATUS=7 \
@@ -462,6 +473,7 @@ for c in start stop wait post-process retire cleanup interactive chat \
     wait "$pid" || rc=$?
     case "$c" in
         harvest) want_script=harvest; want_args=$'arg=--x\narg=a b\narg=' ;;
+        probe) want_script=probe; want_args=$'arg=--x\narg=a b\narg=' ;;
         *) want_script=swarm; want_args="arg=$c"$'\narg=--x\narg=a b\narg=' ;;
     esac
     assert_eq "$c: runs $want_script" "script=$want_script" \
@@ -480,6 +492,31 @@ for c in start stop wait post-process retire cleanup interactive chat \
         "$(grep '^stdin=' "$PROBE_OUT" 2>/dev/null)"
     assert_eq "$c: its exit status" "7" "$rc"
 done
+# Evidence export is a bounded action with no arguments.  It reaches its
+# dedicated executable without first reading checkout or Docker state.
+rm -f "$PROBE_OUT"
+rc=0
+printf 'line on stdin\n' | (cd "$D" && CTL_MARKER=m-export-evidence \
+    PROBE_STATUS=7 exec "$E/libexec/control" --interface "$IFACE" \
+    export-evidence 3> "$TMPDIR/fd3" > /dev/null) &
+pid=$!
+wait "$pid" || rc=$?
+assert_eq "export-evidence: runs evidence" "script=evidence" \
+    "$(grep '^script=' "$PROBE_OUT" 2>/dev/null)"
+assert_eq "export-evidence: in the same process (exec)" "pid=$pid" \
+    "$(grep '^pid=' "$PROBE_OUT" 2>/dev/null)"
+assert_eq "export-evidence: with no arguments" "argc=0" \
+    "$(grep '^argc=' "$PROBE_OUT" 2>/dev/null)"
+assert_eq "export-evidence: in the caller's directory" "cwd=$D" \
+    "$(grep '^cwd=' "$PROBE_OUT" 2>/dev/null)"
+assert_eq "export-evidence: with the caller's environment" \
+    "marker=m-export-evidence" \
+    "$(grep '^marker=' "$PROBE_OUT" 2>/dev/null)"
+assert_eq "export-evidence: its descriptors" "fd3=open" \
+    "$(grep '^fd3=' "$PROBE_OUT" 2>/dev/null)"
+assert_eq "export-evidence: and standard input" "stdin=line on stdin" \
+    "$(grep '^stdin=' "$PROBE_OUT" 2>/dev/null)"
+assert_eq "export-evidence: its exit status" "7" "$rc"
 # Actions read nothing first: no swarmfile, Git or Docker call, even
 # outside a checkout.
 fd_reset
@@ -673,6 +710,7 @@ for bad in 'not json' '{"schema": "swarm-core.state/v1"} {}' \
 done
 for f in '.engagement_id = 5' '.engagement_token = {}' \
         '.docker_daemon = []' '.repo_root = 1' '.base_commit = true' \
+        '.image_id = "mutable-tag"' \
         '.cleanup = "x"' '.cleanup = {runs: []}' \
         '.cleanup = {started_at: "t", runs: 3}' \
         '.target = {repo: "x"}' '.target = 5'; do
@@ -1330,6 +1368,26 @@ obs_ok "observe with every trace target set" "$rc"
 assert_eq "  through the bare repo and the mirror" "true|[]" \
     "$(q .engagement.complete)|$(q .conditions)"
 assert_eq "  and no trace file" "" "$(ls -A "$TR")"
+
+echo ""
+echo "=== 10. Probe profile documents fail atomically ==="
+fd_reset
+for bad in \
+        'not-json' \
+        '{}' \
+        '[]' \
+        '[{"driver":"fake","model":"fake","auth":"none","extra":true}]' \
+        '[{"driver":"fake","model":"fake"}]' \
+        '[{"driver":"fake","model":"fake","auth":"none","access_program":"daybreak_blue"}]'; do
+    printf '%s\n' "$bad" > "$TMPDIR/profiles.json"
+    rc=$(ctl --interface "$IFACE" probe --profiles "$TMPDIR/profiles.json")
+    assert_eq "invalid probe profile exits nonzero: $bad" "true" \
+        "$([ "$rc" -ne 0 ] && echo true || echo false)"
+    assert_eq "invalid probe profile emits no partial JSON: $bad" "" \
+        "$(cat "$TMPDIR/out")"
+    assert_eq "invalid probe profile reaches no Docker call: $bad" "" \
+        "$(cat "$FD/log")"
+done
 
 echo ""
 echo "==============================="

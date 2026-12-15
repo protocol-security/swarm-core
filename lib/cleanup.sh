@@ -17,6 +17,26 @@
 CLEANUP_DISCARD=false
 CLEANUP_ALLOW_UNHARVESTED=false
 CLEANUP_HELPER_LABEL="swarm-core.cleanup"
+CLEANUP_IMAGE_REF="${CLEANUP_IMAGE_REF:-${IMAGE_NAME:-}}"
+
+# Load the immutable image recorded for this engagement. State written by
+# older releases has no image_id and keeps using the lifecycle image tag.
+cleanup_image_ref_load() {
+    local state image
+    state=$(swarm_state_read "$STATE_FILE") || return 1
+    if ! image=$(jq -r '
+          if has("image_id") then
+            .image_id
+            | if type == "string"
+                 and test("^sha256:[0-9a-f]{64}$")
+              then . else error("invalid image_id") end
+          else "" end
+        ' <<< "$state" 2>/dev/null); then
+        echo "ERROR: invalid immutable image id in ${STATE_FILE}." >&2
+        return 1
+    fi
+    CLEANUP_IMAGE_REF="${image:-${IMAGE_NAME:-}}"
+}
 
 # Print STRING as lowercase hex (swarm_recovery_hex).
 cleanup_hex() {
@@ -450,7 +470,8 @@ cleanup_scan() {
             # shellcheck disable=SC2034  # read by swarm_scan_volume
             SWARM_SCAN_DOCKER_ARGS=(--name "${PROJECT}-cleanup-scan-${tag}-$$"
                 --label "${CLEANUP_HELPER_LABEL}=${PROJECT}")
-            if swarm_scan_volume "$path" "$IMAGE_NAME" "${context:-full}" \
+            if swarm_scan_volume "$path" "$CLEANUP_IMAGE_REF" \
+                    "${context:-full}" \
                     "$out" "" cleanup 2>"$out.err"; then
                 # shellcheck disable=SC2034
                 SWARM_SCAN_DOCKER_ARGS=()
@@ -631,7 +652,7 @@ cleanup_delete_host() {
             --user 0 --entrypoint sh --name "$name" \
             --label "${CLEANUP_HELPER_LABEL}=${PROJECT}" \
             --mount "type=bind,src=${RUNTIME_DIR},dst=/runtime" \
-            "$IMAGE_NAME" -c '
+            "$CLEANUP_IMAGE_REF" -c '
                 t="/runtime/$1"
                 [ -f "$t/.swarm-cleanup-$2" ] \
                     && [ "$(cat "$t/.swarm-cleanup-$2")" = "$2" ] \
@@ -812,6 +833,7 @@ HELP
         return 0
     fi
     swarm_legacy_refuse "$RUNTIME_DIR" "$STATE_FILE" || return 1
+    cleanup_image_ref_load || return 1
     swarm_engagement_daemon_check "$STATE_FILE" || return 1
     cleanup_settle_helpers || return 1
     cleanup_no_pending || return 1
@@ -862,12 +884,11 @@ HELP
         return 1
     fi
 
-    # The images the build kept for the containers can go now.
-    cleanup_drop_kept_images
 
     # Then everything again, the volumes now free: nothing checked
     # before retire is trusted after it.
     cleanup_examine "$RETIRE_SCRATCH" free || return 1
+
     local total="$CLEANUP_TOTAL" n kind path mode dir
 
     # Preserve every source under a new snapshot, then verify the
@@ -1086,6 +1107,10 @@ HELP
         [ -e "$f" ] || [ -L "$f" ] || continue
         rm -f "$f" || return 1
     done
+    # No later cleanup path needs the engagement image: all scans and
+    # helper-backed deletions have completed. Drop its keep names before
+    # clearing the engagement so an interrupted removal is retried.
+    cleanup_drop_kept_images
     swarm_state_update "$STATE_FILE" '{schema: .schema, project: .project,
         repo_root: .repo_root}' || return 1
     echo "Cleaned up engagement ${engagement}."

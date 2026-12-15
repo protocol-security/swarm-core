@@ -2012,8 +2012,8 @@ cat > "$TMPDIR/csa_pp_default.json" <<'EOF'
   "agents": [{ "count": 1, "model": "fake", "driver": "fake" }],
   "post_process": { "prompt": "r.md" } }
 EOF
-assert_eq "configured post-process keeps default driver" \
-    "fake,claude-code" \
+assert_eq "configured post-process keeps canonical driver set" \
+    "claude-code,fake" \
     "$(compute_swarm_agents "$TMPDIR/csa_pp_default.json")"
 
 cat > "$TMPDIR/csa_default.json" <<'EOF'
@@ -2038,8 +2038,8 @@ cat > "$TMPDIR/csa_mixed.json" <<'EOF'
     { "count": 2, "model": "claude-opus-4-6",  "driver": "claude-code" }
   ] }
 EOF
-assert_eq "mixed drivers (group order preserved)" \
-    "codex-cli,claude-code" \
+assert_eq "mixed drivers are sorted canonically" \
+    "claude-code,codex-cli" \
     "$(compute_swarm_agents "$TMPDIR/csa_mixed.json")"
 
 cat > "$TMPDIR/csa_dedup.json" <<'EOF'
@@ -2064,8 +2064,8 @@ cat > "$TMPDIR/csa_pp_split.json" <<'EOF'
   "agents": [{ "count": 1, "model": "gpt-5" }],
   "post_process": { "prompt": "r.md", "driver": "claude-code" } }
 EOF
-assert_eq "codex agents + claude-code pp -> union" \
-    "codex-cli,claude-code" \
+assert_eq "codex agents + claude-code pp -> canonical union" \
+    "claude-code,codex-cli" \
     "$(compute_swarm_agents "$TMPDIR/csa_pp_split.json")"
 
 cat > "$TMPDIR/csa_pp_same.json" <<'EOF'
@@ -3396,7 +3396,7 @@ for _br_ref in refs/heads/agent-work refs/heads/swarm/abc/interactive-x \
         refs/heads/feature; do
     git -C "$_br_src" update-ref "$_br_ref" "$_br_old"
 done
-awk '$0 ~ /^(create_bare_repo|prepare_bare_repo|begin_engagement)\(\)[[:space:]]*\{/ { p = 1 }
+awk '$0 ~ /^(create_bare_repo|prepare_bare_repo|begin_engagement|swarm_image_id_valid)\(\)[[:space:]]*\{/ { p = 1 }
      p { print }
      p && /^\}[[:space:]]*$/ { p = 0 }' "$_LAUNCH_SH" > "$_br_dir/funcs.sh"
 _br_run() {
@@ -3411,6 +3411,7 @@ _br_run() {
         [ -d "$RUNTIME_DIR" ] || mkdir -m 700 "$RUNTIME_DIR"
         BARE_REPO="$_br_dir/bare-$2.git"
         STATE_FILE="$_br_dir/state-$2.json"
+        IMAGE_REF="sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         create_bare_repo
     ) >/dev/null 2>&1
 }
@@ -3433,6 +3434,9 @@ assert_eq "the bare repo's HEAD is agent-work" "refs/heads/agent-work" \
     "$(git -C "$_br_bare" symbolic-ref HEAD 2>/dev/null)"
 assert_eq "the state file records the Docker daemon" "TEST:DAEMON" \
     "$(jq -r .docker_daemon "$_br_dir/state-1.json" 2>/dev/null)"
+assert_eq "and records the validated immutable image id" \
+    "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" \
+    "$(jq -r .image_id "$_br_dir/state-1.json" 2>/dev/null)"
 assert_eq "and a token of 16 hex digits" "true" \
     "$(jq -r .engagement_token "$_br_dir/state-1.json" 2>/dev/null \
         | grep -qE '^[0-9a-f]{16}$' && echo true || echo false)"
@@ -6455,6 +6459,184 @@ if [ "$_sg_py" = yes ]; then
         done
     done
 fi
+
+echo ""
+echo "=== 65. Explicit Codex access program ==="
+source "$TESTS_DIR/../lib/drivers/codex-cli.sh"
+out=$(CODEX_DAYBREAK=1 agent_codex_daybreak_args "")
+assert_eq "legacy CODEX_DAYBREAK does not add a CLI flag" "" "$out"
+out=$(CODEX_DAYBREAK=1 agent_codex_daybreak_args "daybreak_blue")
+assert_eq "explicit Daybreak adds the Codex CLI flag" \
+    $'--cyber-access-program\ndaybreak_blue' "$out"
+out=$(agent_codex_daybreak_args "")
+assert_eq "unset access program adds no Codex CLI flag" "" "$out"
+rc=0
+agent_codex_daybreak_args "unknown" >/dev/null 2>&1 || rc=$?
+assert_eq "unknown Codex access program is rejected" "true" \
+    "$([ "$rc" -ne 0 ] && echo true || echo false)"
+
+out=$(agent_docker_env "high" "daybreak_blue")
+assert_eq "Codex Docker env receives effort and access program" \
+    $'-e\nCODEX_EFFORT=high\n-e\nSWARM_ACCESS_PROGRAM=daybreak_blue' "$out"
+out=$(CODEX_DAYBREAK=1 agent_docker_env "" "")
+assert_eq "legacy toggle only clears explicit access env" \
+    $'-e\nSWARM_ACCESS_PROGRAM=' "$out"
+cat > "$TMPDIR/post-process-access.json" <<'EOF'
+{
+  "post_process": {
+    "model": "gpt-6-sol",
+    "driver": "codex-cli",
+    "effort": "medium",
+    "auth": "chatgpt",
+    "access_program": "daybreak_blue"
+  }
+}
+EOF
+_pp_profile=$(jq -r '
+    .post_process
+    | [(.effort // ""), (.access_program // "")]
+    | join("|")
+' "$TMPDIR/post-process-access.json")
+IFS='|' read -r _pp_effort _pp_access_program <<< "$_pp_profile"
+out=$(agent_docker_env "$_pp_effort" "$_pp_access_program")
+assert_eq "post-process parser passes effort and access program to Docker env" \
+    $'-e\nCODEX_EFFORT=medium\n-e\nSWARM_ACCESS_PROGRAM=daybreak_blue' "$out"
+
+source "$TESTS_DIR/../lib/drivers/fake.sh"
+rc=0
+agent_docker_env "" "daybreak_blue" >/dev/null 2>&1 || rc=$?
+assert_eq "non-Codex access program is rejected" "true" \
+    "$([ "$rc" -ne 0 ] && echo true || echo false)"
+_probe_action=$(cat "$TESTS_DIR/../libexec/probe")
+assert_eq "probe action loads Docker pin helper" true \
+    "$([[ "$_probe_action" == *'source "$SWARM_DIR/lib/project.sh"'* ]] \
+        && echo true || echo false)"
+assert_eq "probe action pins one Docker context" true \
+    "$([[ "$_probe_action" == *swarm_docker_pin* ]] \
+        && echo true || echo false)"
+assert_eq "probe resolves the normalized checkout project" true \
+    "$([[ "$_probe_action" == *'swarm_project_resolve "$root"'* ]] \
+        && echo true || echo false)"
+assert_eq "probe build captures an immutable iid without a lifecycle tag" true \
+    "$([[ "$_probe_action" == *'--iidfile'* ]] \
+        && [[ "$_probe_action" != *'docker build -t "$IMAGE_NAME"'* ]] \
+        && echo true || echo false)"
+_probe_driver_set="$TMPDIR/probe-driver-set.sh"
+_sg_extract probe_driver_set "$TESTS_DIR/../libexec/probe" \
+    > "$_probe_driver_set"
+# shellcheck source=/dev/null
+source "$_probe_driver_set"
+cat > "$TMPDIR/probe-drivers-a.json" <<'EOF'
+[{"driver":"fake"},{"driver":"codex-cli"},{"driver":"fake"}]
+EOF
+cat > "$TMPDIR/probe-drivers-b.json" <<'EOF'
+[{"driver":"codex-cli"},{"driver":"fake"}]
+EOF
+assert_eq "probe driver set is canonical across profile order" \
+    "codex-cli,fake|codex-cli,fake" \
+    "$(probe_driver_set "$TMPDIR/probe-drivers-a.json")|$(probe_driver_set \
+        "$TMPDIR/probe-drivers-b.json")"
+
+
+echo ""
+echo "=== 66. Exact immutable image selection ==="
+_image_bin="$TMPDIR/exact-image-bin"
+_image_log="$TMPDIR/exact-image.log"
+mkdir -p "$_image_bin"
+cat > "$_image_bin/docker" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$IMAGE_LOG"
+case "$1 $2" in
+    "image inspect")
+        ref="${@: -1}"
+        [ "${IMAGE_PRESENT:-yes}" = yes ] || exit 1
+        [ "$ref" = "$EXPECTED_IMAGE" ] || exit 1
+        case "$*" in
+            *'{{.Id}}'*) printf '%s\n' "$EXPECTED_IMAGE" ;;
+            *) printf '%s\n' "${IMAGE_DRIVERS:-fake,codex-cli}" ;;
+        esac
+        ;;
+    build) exit 0 ;;
+    tag) exit 0 ;;
+    *) exit 99 ;;
+esac
+EOF
+chmod +x "$_image_bin/docker"
+
+# Exercise the image-preparation boundary without running swarm's command
+# dispatcher and its unrelated repository/runtime setup. Reuse the helper
+# above, which extracts one complete top-level function at a time.
+_image_functions="$TMPDIR/exact-image-functions.sh"
+{
+    _sg_extract compute_swarm_agents "$_LAUNCH_SH"
+    _sg_extract swarm_image_id_valid "$_LAUNCH_SH"
+    _sg_extract build_image "$_LAUNCH_SH"
+    _sg_extract keep_image "$_LAUNCH_SH"
+} > "$_image_functions"
+# shellcheck source=/dev/null
+source "$_image_functions"
+cat > "$TMPDIR/exact-image.json" <<'EOF'
+{
+  "driver": "fake",
+  "agents": [
+    {"count": 1, "model": "fake"},
+    {"count": 1, "model": "gpt-test", "driver": "codex-cli"}
+  ]
+}
+EOF
+CONFIG_FILE="$TMPDIR/exact-image.json"
+IMAGE_NAME="mutable-fallback"
+SWARM_DIR="$TESTS_DIR/.."
+EXPECTED_IMAGE="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+export CONFIG_FILE IMAGE_NAME SWARM_DIR EXPECTED_IMAGE
+
+: > "$_image_log"
+rc=0
+PATH="$_image_bin:$PATH" IMAGE_LOG="$_image_log" \
+    IMAGE_DRIVERS="codex-cli,fake" SWARM_IMAGE_ID="$EXPECTED_IMAGE" \
+    build_image >/dev/null 2>&1 || rc=$?
+assert_eq "matching exact image succeeds" "0" "$rc"
+assert_eq "matching exact image does not build or tag fallback" "0|0" \
+    "$(grep -c '^build ' "$_image_log" || true)|$(grep -c '^tag ' "$_image_log" || true)"
+
+cat > "$TMPDIR/exact-image-reordered.json" <<'EOF'
+{
+  "driver": "fake",
+  "agents": [
+    {"count": 1, "model": "gpt-test", "driver": "codex-cli"},
+    {"count": 1, "model": "fake"}
+  ]
+}
+EOF
+CONFIG_FILE="$TMPDIR/exact-image-reordered.json"
+: > "$_image_log"
+rc=0
+PATH="$_image_bin:$PATH" IMAGE_LOG="$_image_log" \
+    IMAGE_DRIVERS="codex-cli,fake" SWARM_IMAGE_ID="$EXPECTED_IMAGE" \
+    build_image >/dev/null 2>&1 || rc=$?
+assert_eq "reordered profiles reuse the same canonical exact image" "0|0|0" \
+    "$rc|$(grep -c '^build ' "$_image_log" || true)|$(grep -c '^tag ' \
+        "$_image_log" || true)"
+CONFIG_FILE="$TMPDIR/exact-image.json"
+
+for _image_case in absent mismatch; do
+    : > "$_image_log"
+    rc=0
+    if [ "$_image_case" = absent ]; then
+        PATH="$_image_bin:$PATH" IMAGE_LOG="$_image_log" IMAGE_PRESENT=no \
+            SWARM_IMAGE_ID="$EXPECTED_IMAGE" build_image >/dev/null 2>&1 \
+            || rc=$?
+    else
+        PATH="$_image_bin:$PATH" IMAGE_LOG="$_image_log" \
+            IMAGE_DRIVERS="fake" SWARM_IMAGE_ID="$EXPECTED_IMAGE" \
+            build_image >/dev/null 2>&1 || rc=$?
+    fi
+    assert_eq "exact image $_image_case fails" "true" \
+        "$([ "$rc" -ne 0 ] && echo true || echo false)"
+    assert_eq "exact image $_image_case never builds or falls back to tag" \
+        "0|0" \
+        "$(grep -c '^build ' "$_image_log" || true)|$(grep -c 'mutable-fallback' "$_image_log" || true)"
+done
 
 echo ""
 echo "==============================="

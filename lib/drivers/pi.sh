@@ -437,9 +437,11 @@ JQ
 }
 
 agent_docker_env() {
+    _agent_access_program_none "${2:-}" || return 1
     if [ -n "${1:-}" ]; then
         printf -- '-e\nPI_EFFORT=%s\n' "$1"
     fi
+    printf -- '-e\nSWARM_ACCESS_PROGRAM=\n'
 }
 
 # Explicit group credentials win. Otherwise select one auth source so a

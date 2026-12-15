@@ -229,3 +229,208 @@ _extract_jsonl_stats() {
     printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s" \
         "$cost" "$tok_in" "$tok_out" "$cache_rd" "$cache_cr" "$dur" "$api_ms" "$turns"
 }
+
+# Read credential values that are safe to use only as an in-memory masking
+# set. The recursive key match is deliberately restricted to credential
+# fields; unrelated account and workspace identifiers are not secrets.
+_provider_secret_values() {
+    local auth_json="${1:-}"
+    if [ ! -f "$auth_json" ]; then
+        printf '[]\n'
+        return
+    fi
+    jq -c '
+        [
+          paths(scalars) as $path
+          | ($path[-1] | tostring | ascii_downcase) as $key
+          | select($key | test("^(openai_api_key|api_?key|access_?token|refresh_?token|id_?token|auth_?token)$"))
+          | getpath($path)
+          | select(type == "string" and length > 0)
+        ]
+        | unique
+    ' "$auth_json" 2>/dev/null || printf '[]\n'
+}
+
+# Mask both exact mounted credentials and common bearer/API-token shapes.
+# Args: <text> [auth_json]
+_provider_mask_text() {
+    local text="${1:-}" auth_json="${2:-}"
+    local secrets
+    secrets=$(_provider_secret_values "$auth_json")
+    jq -nr --arg text "$text" --argjson secrets "$secrets" '
+        reduce $secrets[] as $secret
+          ($text; if ($secret | length) > 0
+                  then split($secret) | join("[REDACTED]")
+                  else .
+                 end)
+        | gsub("(?i)(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})";
+               "[REDACTED]")
+        | reduce explode[] as $cp
+            ({text: "", full: false};
+             if .full then .
+             elif ((.text + ([$cp] | implode)) | utf8bytelength) <= 16384
+             then .text += ([$cp] | implode)
+             else .full = true
+             end)
+        | .text
+    '
+}
+
+# Enumerate every bounded request/trace scalar in jq traversal order.
+# Credential-like values are represented by an omission object, never copied.
+# Args: <event_json> <source> [auth_json]
+_provider_identifier_entries() {
+    local event_json="${1:-}" source="${2:-}" auth_json="${3:-}"
+    local secrets
+    secrets=$(_provider_secret_values "$auth_json")
+    jq -cn \
+        --argjson event "$event_json" \
+        --arg source "$source" \
+        --argjson secrets "$secrets" '
+      def token_shaped:
+        test("(?i)^(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})$");
+      def json_path($path):
+        reduce $path[] as $part
+          ("";
+           if ($part | type) == "number" then . + "[" + ($part | tostring) + "]"
+           elif ($part | test("^[A-Za-z_][A-Za-z0-9_-]*$")) then . + "." + $part
+           else . + "[" + ($part | tojson) + "]"
+           end);
+      [
+        $event
+        | paths(scalars) as $path
+        | ($path[-1] | tostring) as $key
+        | ($key | ascii_downcase) as $lower
+        | ($lower | gsub("[ _-]"; "")) as $normalized
+        | select($normalized == "requestid"
+                 or $normalized == "xrequestid"
+                 or $normalized == "traceid"
+                 or $normalized == "cfray")
+        | getpath($path)
+        | select(type == "string" and length > 0 and length <= 200)
+        | select(test("[[:cntrl:]]") | not)
+        | . as $value
+        | ({key: $key, path: json_path($path), source: $source}
+           + if (($secrets | index($value)) != null or ($value | token_shaped))
+             then {omitted: "credential_like"}
+             else {value: $value}
+             end)
+      ]
+    '
+}
+
+# Project provider session IDs through the same credential and token-shape
+# boundary used by failure evidence. Order is retained and duplicates removed.
+# Args: <sessions_json> [auth_json]
+_provider_project_sessions() {
+    local sessions_json="${1:-[]}" auth_json="${2:-}" secrets
+    secrets=$(_provider_secret_values "$auth_json")
+    jq -ce --argjson secrets "$secrets" '
+      def token_shaped:
+        test("(?i)^(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})$");
+      reduce ([.[]
+                | select(type == "string" and length > 0 and length <= 200)
+                | select(test("^[A-Za-z0-9][A-Za-z0-9._:-]*$"))
+                | . as $session
+                | select(($secrets | index($session)) == null)
+                | select(($session | token_shaped) | not)][]) as $id
+        ([]; if index($id) == null then . + [$id] else . end)
+      | if length <= 64 then . else error("too many provider sessions") end
+    ' <<< "$sessions_json"
+}
+
+# Apply the single provider-failure output projection used by real and fake
+# drivers. Invalid top-level evidence is rejected; unsafe optional values are
+# dropped rather than copied.
+# Args: <evidence_json> [auth_json]
+_provider_project_evidence() {
+    local evidence_json="${1:-}" auth_json="${2:-}"
+    local secrets message sessions
+    secrets=$(_provider_secret_values "$auth_json")
+    message=$(jq -er '
+        select(type == "object"
+               and .schema == "swarm-core.provider-failure/v1"
+               and (.source == "turn.failed"
+                    or .source == "error"
+                    or .source == "provider_error"
+                    or .source == "stderr"
+                    or .source == "provider_retry_exhaustion"))
+        | .message
+        | select(type == "string")
+    ' <<< "$evidence_json") || return 1
+    message=$(_provider_mask_text "$message" "$auth_json")
+    sessions=$(jq -ce '.provider_session_ids' <<< "$evidence_json") \
+        || return 1
+    sessions=$(_provider_project_sessions "$sessions" "$auth_json") \
+        || return 1
+
+    jq -ce \
+        --arg message "$message" \
+        --argjson secrets "$secrets" \
+        --argjson sessions "$sessions" '
+      def token_shaped:
+        if type == "string"
+        then test("(?i)^(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})$")
+        else false
+        end;
+      def safe_string($limit):
+        if type == "string"
+        then utf8bytelength > 0 and utf8bytelength <= $limit
+             and (test("[[:cntrl:]]") | not)
+        else false
+        end;
+      select(type == "object"
+             and .schema == "swarm-core.provider-failure/v1"
+             and (.source == "turn.failed"
+                  or .source == "error"
+                  or .source == "provider_error"
+                  or .source == "stderr"
+                  or .source == "provider_retry_exhaustion")
+             and ($message | safe_string(16384))
+             and (.provider_session_ids | type == "array")
+             and (.identifiers | type == "array"))
+      | {
+          schema: "swarm-core.provider-failure/v1",
+          source: .source,
+          message: $message,
+          http_status:
+            (if (.http_status | type) == "number"
+             then if .http_status == (.http_status | floor)
+                     and .http_status >= 100 and .http_status <= 599
+                  then .http_status else null end
+             else null end),
+          provider_code:
+            (.provider_code as $code
+             | if ($code | safe_string(200))
+                  and (($secrets | index($code)) == null)
+                  and (($code | token_shaped) | not)
+               then $code else null end),
+          provider_session_ids: $sessions,
+          identifiers:
+            [.identifiers[]
+             | select(type == "object"
+                      and (.key | safe_string(200))
+                      and (.path | safe_string(200))
+                      and (.source | safe_string(50)))
+             | if .omitted == "credential_like"
+               then {key, path, source, omitted: "credential_like"}
+               elif (.value as $value
+                     | ($value | safe_string(200))
+                       and (($secrets | index($value)) == null)
+                       and (($value | token_shaped) | not))
+               then {key, path, source, value}
+               else {key, path, source, omitted: "credential_like"}
+               end]
+        }
+    ' <<< "$evidence_json"
+}
+
+# Reject access-program configuration for drivers that do not implement one.
+# Args: [access_program]
+_agent_access_program_none() {
+    local access_program="${1:-}"
+    if [ -n "$access_program" ]; then
+        echo "ERROR: access_program is not supported by this driver." >&2
+        return 1
+    fi
+}
