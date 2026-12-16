@@ -4,11 +4,12 @@ Unreleased
 
   - Export privacy-bounded provider-failure rows from uniquely owned numbered
     and post-process workspaces with 'swarm control --interface
-    swarm-core.control/v1 export-evidence'. Mark evidence pending durably
-    before every provider invocation and fail export until extraction proves
-    that no terminal provider failure occurred or its row is durable. Retain
-    bounded request, trace, and provider session identifiers across bounded
-    JSON events and stderr lines while excluding credentials, raw prompts,
+    swarm-core.control/v1 export-evidence'. Publish a durable clean empty
+    stream before workspace setup, then mark evidence pending before every
+    provider invocation and fail export until extraction proves that no
+    terminal provider failure occurred or its row is durable. Retain bounded
+    request, trace, and provider session identifiers across bounded JSON
+    events and stderr lines while excluding credentials, raw prompts,
     responses, tool output, reasoning, and complete provider events. Cap each
     durable workload stream at 1 MiB and stop provider work rather than mark
     evidence clean when another row would exceed it. Validate all rows and

@@ -61,6 +61,7 @@ NAMES=(
     swarm-core-runtime-test-9
     swarm-core-runtime-test-10
     swarm-core-runtime-test-11
+    swarm-core-runtime-test-12
 )
 
 cleanup() {
@@ -232,6 +233,13 @@ agent_docker_env() { :; }
 agent_docker_auth() { printf -- '-e\nSWARM_AUTH_MODE=\n'; }
 agent_install_cmd() { :; }
 DRIVER
+
+cat > "$WORKDIR/slow-setup.sh" <<'SETUP'
+#!/bin/bash
+touch /workspace/setup-started
+sleep 600
+SETUP
+chmod +x "$WORKDIR/slow-setup.sh"
 chmod +x "$WORKDIR/test-committer.sh"
 
 start_container() {
@@ -263,6 +271,20 @@ wait_for_session() {
     done
     echo "    timed out waiting for 'session start' in ${name}"
     docker logs "$name" 2>&1 | tail -15 | sed 's/^/      /'
+    return 1
+}
+
+wait_for_setup() {
+    local name="$1" timeout="${2:-30}"
+    local i
+    for i in $(seq 1 "$timeout"); do
+        if docker exec "$name" test -e /workspace/setup-started \
+                >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "    timed out waiting for workspace setup in ${name}"
     return 1
 }
 
@@ -465,6 +487,21 @@ stats_projection() {
 provider_rows_file() {
     printf '%s/%s-provider-failures.jsonl\n' "$WORKDIR" "$1"
 }
+
+echo
+echo "=== Item 2: SIGTERM during setup leaves complete empty evidence ==="
+start_container "${NAMES[11]}" \
+    -v "$WORKDIR/slow-setup.sh:/slow-setup.sh:ro" \
+    -e SWARM_SETUP=/slow-setup.sh
+wait_for_setup "${NAMES[11]}" || exit 1
+docker stop -t 1 "${NAMES[11]}" >/dev/null
+await_exit "${NAMES[11]}" >/dev/null
+STATE_2="$WORKDIR/setup-provider-state"
+docker cp \
+    "${NAMES[11]}:/workspace/agent_logs/provider_failures_1.state" \
+    "$STATE_2" >/dev/null 2>&1 || true
+check "setup stop retains a complete empty provider stream" \
+    "$(cat "$STATE_2" 2>/dev/null || echo missing)" "clean"
 
 echo
 echo "=== Item 3: SIGTERM mid-session ==="

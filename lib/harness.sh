@@ -566,6 +566,24 @@ harness_set_provider_evidence_state() {
     fi
 }
 
+# A setup interrupted before the first provider invocation still has a
+# complete empty evidence stream. Publish that state before setup can block.
+harness_require_clean_provider_evidence_state() {
+    if [ -L "$_PROVIDER_EVIDENCE_STATE_FILE" ]; then
+        hlog_err "provider failure evidence state is unsafe"
+        return 1
+    fi
+    if [ ! -e "$_PROVIDER_EVIDENCE_STATE_FILE" ]; then
+        if ! harness_set_provider_evidence_state clean; then
+            hlog_err "cannot initialize provider failure evidence state"
+            return 1
+        fi
+    elif [ "$(cat "$_PROVIDER_EVIDENCE_STATE_FILE" 2>/dev/null)" != clean ]; then
+        hlog_err "provider failure evidence persistence is pending"
+        return 1
+    fi
+}
+
 # Atomically discard provider failures superseded by an invocation that did not
 # end in a recognized provider failure. The pending marker remains visible
 # until the empty stream is durable.
@@ -904,6 +922,8 @@ export SWARM_CFG_PROMPT="${SWARM_CFG_PROMPT:-${SWARM_PROMPT}}"
 export SWARM_CFG_SETUP="${SWARM_CFG_SETUP:-${SWARM_SETUP}}"
 
 hlog "starting driver=${SWARM_DRIVER} model=${SWARM_MODEL} prompt=${SWARM_PROMPT} context=${SWARM_CONTEXT}"
+_PROVIDER_EVIDENCE_FILE="/workspace/agent_logs/provider_failures_${AGENT_ID}.jsonl"
+_PROVIDER_EVIDENCE_STATE_FILE="/workspace/agent_logs/provider_failures_${AGENT_ID}.state"
 
 # Write the driver's activity jq filter to a file so the
 # activity-filter.sh subprocess (piped from agent_run) can read it.
@@ -960,6 +980,10 @@ CTXHOOK
                 > ".git/hooks/$_hook"
             chmod +x ".git/hooks/$_hook"
         done
+    fi
+
+    if ! harness_require_clean_provider_evidence_state; then
+        exit 1
     fi
 
     # Run project-specific setup if provided.
@@ -1050,6 +1074,9 @@ HOOK
 fi
 
 cd /workspace
+if ! harness_require_clean_provider_evidence_state; then
+    exit 1
+fi
 STATS_FILE="/workspace/${STATS_FILE}"
 
 IDLE_COUNT=0
@@ -1057,21 +1084,6 @@ IDLE_FILE="/workspace/agent_logs/idle_agent_${AGENT_ID}"
 RETRY_FILE="/workspace/agent_logs/retry_agent_${AGENT_ID}"
 rm -f "$RETRY_FILE"
 SESSION_SEQUENCE=0
-_PROVIDER_EVIDENCE_FILE="/workspace/agent_logs/provider_failures_${AGENT_ID}.jsonl"
-_PROVIDER_EVIDENCE_STATE_FILE="/workspace/agent_logs/provider_failures_${AGENT_ID}.state"
-if [ -L "$_PROVIDER_EVIDENCE_STATE_FILE" ]; then
-    hlog_err "provider failure evidence state is unsafe"
-    exit 1
-fi
-if [ ! -e "$_PROVIDER_EVIDENCE_STATE_FILE" ]; then
-    if ! harness_set_provider_evidence_state clean; then
-        hlog_err "cannot initialize provider failure evidence state"
-        exit 1
-    fi
-elif [ "$(cat "$_PROVIDER_EVIDENCE_STATE_FILE" 2>/dev/null)" != clean ]; then
-    hlog_err "provider failure evidence persistence is pending"
-    exit 1
-fi
 if [ -f "$_PROVIDER_EVIDENCE_FILE" ]; then
     if ! SESSION_SEQUENCE=$(jq -sr '
         [.[] | .session_sequence
