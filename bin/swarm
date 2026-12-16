@@ -792,7 +792,8 @@ engagement_reprocess_match() {
 # already-verified staged repository. Recover that one crash boundary only
 # when its retained source-ref manifest and prepared refs still match.
 resume_archived_bare_repo() {
-    local new="${BARE_REPO}.new" source expected actual digest rc=0 ok=false
+    local new="${BARE_REPO}.new" repo source expected actual inventory omit
+    local digest="" rc=0 ok=false publish=false inventory_matches=false
     local has_target target_prep="" candidate
     has_target=$(swarm_state_read "$STATE_FILE" | jq -r 'has("target")') \
         || return 1
@@ -818,51 +819,117 @@ resume_archived_bare_repo() {
             && ! swarm_target_join_check "$STATE_FILE" "$RUNTIME_DIR"; then
         return 1
     fi
+
     if [ -e "$BARE_REPO" ] || [ -L "$BARE_REPO" ]; then
-        return 0
-    fi
-    source="$new/.swarm-source-refs"
-    if [ ! -d "$new" ] || [ -L "$new" ] \
-            || [ ! -f "$source" ] || [ -L "$source" ]; then
-        echo "ERROR: the recorded archived engagement has no complete staged bare repo." >&2
-        return 1
-    fi
-    if command -v sha256sum >/dev/null 2>&1; then
-        digest=$(sha256sum < "$source") || return 1
+        if [ -L "$BARE_REPO" ] || [ ! -d "$BARE_REPO" ]; then
+            echo "ERROR: the published archived bare repo is not a directory." >&2
+            return 1
+        fi
+        repo="$BARE_REPO"
     else
-        digest=$(shasum -a 256 < "$source") || return 1
+        if [ ! -d "$new" ] || [ -L "$new" ]; then
+            echo "ERROR: the recorded archived engagement has no complete staged bare repo." >&2
+            return 1
+        fi
+        repo="$new"
+        publish=true
     fi
-    digest=${digest%% *}
-    if [ "$digest" != "$SWARM_REPROCESS_REFS_SHA256" ]; then
-        echo "ERROR: the staged archived ref manifest does not match the recorded engagement." >&2
+    source="$repo/.swarm-source-refs"
+    swarm_tmp_file expected reprocess-expected || return 1
+    swarm_tmp_file actual reprocess-actual || return 1
+    swarm_tmp_file inventory reprocess-inventory || return 1
+
+    if git -C "$repo" for-each-ref --sort=refname \
+            --format='%(refname) %(objectname)' > "$actual"; then
+        if [ -e "$source" ] || [ -L "$source" ]; then
+            if [ ! -L "$source" ] && [ -f "$source" ]; then
+                cat "$source" > "$inventory" || rc=2
+            else
+                rc=2
+            fi
+            if [ "$rc" -le 1 ]; then
+                if command -v sha256sum >/dev/null 2>&1; then
+                    digest=$(sha256sum < "$inventory") || rc=2
+                else
+                    digest=$(shasum -a 256 < "$inventory") || rc=2
+                fi
+                digest="${digest%% *}"
+                [ "$digest" = "$SWARM_REPROCESS_REFS_SHA256" ] \
+                    && inventory_matches=true
+            fi
+        elif $publish; then
+            rc=2
+        else
+            # prepare_archived_bare_repo adds these refs when the source did
+            # not own them, but preserves an exact matching source ref. Try
+            # every possible original ownership combination against the
+            # recorded source digest.
+            for omit in none agent-work base both; do
+                case "$omit" in
+                    none)
+                        cat "$actual" > "$inventory" || rc=2 ;;
+                    agent-work)
+                        LC_ALL=C grep -v '^refs/heads/agent-work ' \
+                            "$actual" > "$inventory" || rc=$? ;;
+                    base)
+                        LC_ALL=C grep -v '^refs/swarm/base ' \
+                            "$actual" > "$inventory" || rc=$? ;;
+                    both)
+                        LC_ALL=C grep -v \
+                            -e '^refs/heads/agent-work ' \
+                            -e '^refs/swarm/base ' \
+                            "$actual" > "$inventory" || rc=$? ;;
+                esac
+                if [ "$rc" -le 1 ]; then
+                    rc=0
+                    if command -v sha256sum >/dev/null 2>&1; then
+                        digest=$(sha256sum < "$inventory") || rc=2
+                    else
+                        digest=$(shasum -a 256 < "$inventory") || rc=2
+                    fi
+                    digest="${digest%% *}"
+                    if [ "$rc" -eq 0 ] \
+                            && [ "$digest" \
+                                = "$SWARM_REPROCESS_REFS_SHA256" ]; then
+                        inventory_matches=true
+                        break
+                    fi
+                fi
+                rc=0
+            done
+            $inventory_matches || rc=2
+        fi
+        if [ "$rc" -le 1 ] && $inventory_matches; then
+            rc=0
+            LC_ALL=C grep -v \
+                -e '^refs/heads/agent-work ' -e '^refs/swarm/base ' \
+                "$inventory" > "$expected" || rc=$?
+            if [ "$rc" -le 1 ]; then
+                printf '%s %s\n%s %s\n' \
+                    refs/heads/agent-work "$SWARM_REPROCESS_HEAD" \
+                    refs/swarm/base "$SWARM_REPROCESS_BASE" >> "$expected"
+                LC_ALL=C sort -o "$expected" "$expected" \
+                    && cmp -s "$expected" "$actual" \
+                    && [ "$(git -C "$repo" symbolic-ref HEAD 2>/dev/null)" \
+                        = refs/heads/agent-work ] \
+                    && [ "$(git -C "$repo" rev-parse --verify \
+                        "refs/heads/agent-work^{commit}" 2>/dev/null)" \
+                        = "$SWARM_REPROCESS_HEAD" ] \
+                    && [ "$(git -C "$repo" rev-parse --verify \
+                        "refs/swarm/base^{commit}" 2>/dev/null)" \
+                        = "$SWARM_REPROCESS_BASE" ] \
+                    && git -C "$repo" fsck --full --no-progress --no-dangling \
+                    && ok=true
+            fi
+        fi
+    fi
+    rm -f "$expected" "$actual" "$inventory"
+    if ! $ok; then
+        echo "ERROR: the archived bare repo is incomplete or changed." >&2
         return 1
     fi
-    expected=$(mktemp "$RUNTIME_DIR/.reprocess-expected.XXXXXX") || return 1
-    actual=$(mktemp "$RUNTIME_DIR/.reprocess-actual.XXXXXX") || {
-        rm -f "$expected"
-        return 1
-    }
-    LC_ALL=C grep -v \
-        -e '^refs/heads/agent-work ' -e '^refs/swarm/base ' \
-        "$source" > "$expected" || rc=$?
-    if [ "$rc" -le 1 ]; then
-        printf '%s %s\n%s %s\n' \
-            refs/heads/agent-work "$SWARM_REPROCESS_HEAD" \
-            refs/swarm/base "$SWARM_REPROCESS_BASE" >> "$expected"
-        LC_ALL=C sort -o "$expected" "$expected" \
-            && git -C "$new" for-each-ref --sort=refname \
-                --format='%(refname) %(objectname)' > "$actual" \
-            && cmp -s "$expected" "$actual" \
-            && [ "$(git -C "$new" symbolic-ref HEAD 2>/dev/null)" \
-                = refs/heads/agent-work ] \
-            && [ "$(git -C "$new" rev-parse --verify "HEAD^{commit}" \
-                2>/dev/null)" = "$SWARM_REPROCESS_HEAD" ] \
-            && git -C "$new" fsck --full --no-progress --no-dangling \
-            && ok=true
-    fi
-    rm -f "$expected" "$actual"
-    if ! $ok || ! mv "$new" "$BARE_REPO"; then
-        echo "ERROR: the staged archived bare repo is incomplete or changed." >&2
+    if $publish && ! mv "$new" "$BARE_REPO"; then
+        echo "ERROR: cannot publish the staged archived bare repo." >&2
         return 1
     fi
     rm -f "$BARE_REPO/.swarm-source-refs"
@@ -2020,10 +2087,14 @@ cmd_post_process() {
     # The state decides: a recorded engagement is joined, never made
     # again, and only a complete one is joined.
     pp_engaged=$(swarm_engagement_recorded "$STATE_FILE") || exit 1
-    if $reprocess_requested && [ -n "$pp_engaged" ]; then
-        engagement_reprocess_match || exit 1
-        resume_archived_bare_repo || exit 1
-        mirror_submodules missing
+    if [ -n "$pp_engaged" ]; then
+        swarm_engagement_join "$STATE_FILE" || exit 1
+        swarm_engagement_daemon_check "$STATE_FILE" || exit 1
+        if $reprocess_requested; then
+            engagement_reprocess_match || exit 1
+            resume_archived_bare_repo || exit 1
+            mirror_submodules missing
+        fi
     fi
     if [ -z "$pp_engaged" ]; then
         # A token names an engagement to join, never a new one.
@@ -2046,8 +2117,6 @@ cmd_post_process() {
             "${SWARM_REPROCESS_REFS_SHA256:-}"
         mirror_submodules
     else
-        swarm_engagement_join "$STATE_FILE" || exit 1
-        swarm_engagement_daemon_check "$STATE_FILE" || exit 1
         swarm_engagement_complete "$pp_engaged" "$BARE_REPO" || exit 1
         swarm_target_join_check "$STATE_FILE" "$RUNTIME_DIR" || exit 1
         # The numbered agents must be done: post-process works on what

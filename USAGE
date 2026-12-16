@@ -842,6 +842,22 @@ POST-PROCESSING
     automatically via 'swarm wait' after numbered agents have already
     been started. 'swarm wait' does not launch numbered agents.
 
+    Exact archived reprocessing is a caller contract for an existing recorded
+    engagement. The caller must set all three variables together:
+
+        SWARM_REPROCESS_BASE
+            The full object ID of the engagement's original base commit.
+        SWARM_REPROCESS_HEAD
+            The full object ID of the restored archived agent-work commit.
+        SWARM_REPROCESS_REFS_SHA256
+            The lowercase SHA-256 of the archived source ref inventory,
+            sorted by ref name as "<ref> <object-id>" lines.
+
+    Omitting any one is an error. The values must match base_commit,
+    mirror_commit and mirror_refs_sha256 in the recorded state. post-process
+    checks SWARM_ENGAGEMENT_TOKEN and the recorded Docker daemon before it
+    publishes staged target, bare-repository or submodule-mirror state.
+
     post-process refuses while numbered agents of the engagement run: stop them
     ('swarm stop --numbered') or wait for them first. A post-process
     container is never replaced: while <project>-agent-post is there,

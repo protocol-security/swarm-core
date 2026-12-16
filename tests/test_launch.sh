@@ -1437,7 +1437,7 @@ _hl_sub_mode=$(_hl_mode "$_hl_sub_pack")
 for _hl_fn in swarm_image_id_valid create_bare_repo prepare_bare_repo \
         prepare_archived_bare_repo begin_engagement engagement_base \
         engagement_mirror_commit engagement_reprocess_match \
-        resume_archived_bare_repo mirror_submodules; do
+        resume_archived_bare_repo swarm_tmp_file mirror_submodules; do
     awk -v fn="$_hl_fn" '$0 ~ "^" fn "\\(\\)[[:space:]]*\\{" { p = 1 }
          p { print }
          p && /^\}[[:space:]]*$/ { exit }' "$_hl_launch"
@@ -1590,6 +1590,58 @@ assert_eq "a recorded archived staging crash resumes repo and mirrors exactly" \
     "$_hl_resume_rc|$(git -C "$_hl_resume_bare" rev-parse HEAD 2>/dev/null)|$(
         [ -e "$_hl_resume_bare.new" ] && echo yes || echo no)|$(
         git -C "$_hl_resume_mirror" rev-parse HEAD 2>/dev/null)"
+_hl_resume_existing() {
+    local rc=0
+    (
+        # shellcheck source=/dev/null
+        source "$TMPDIR/hl_funcs.sh"
+        RUNTIME_DIR="$_hl_resume_runtime"
+        BARE_REPO="$_hl_resume_bare"
+        STATE_FILE="$_hl_resume_runtime/state.json"
+        SWARM_REPROCESS_BASE="$_hl_archive_base"
+        SWARM_REPROCESS_HEAD="$_hl_archive_head"
+        SWARM_REPROCESS_REFS_SHA256="$_hl_archive_refs_sha256"
+        resume_archived_bare_repo
+    ) >/dev/null 2>&1 || rc=$?
+    printf '%s' "$rc"
+}
+assert_eq "an unchanged published archived repo resumes idempotently" "0" \
+    "$(_hl_resume_existing)"
+_hl_original_refs_sha256="$_hl_archive_refs_sha256"
+_hl_archive_refs_sha256=$(git -C "$_hl_resume_bare" for-each-ref \
+    --sort=refname --format='%(refname) %(objectname)' \
+    | _hl_sha256 | cut -d' ' -f1)
+jq -c --arg refs "$_hl_archive_refs_sha256" \
+    '.mirror_refs_sha256 = $refs' "$_hl_resume_runtime/state.json" \
+    > "$_hl_resume_runtime/state.new"
+mv "$_hl_resume_runtime/state.new" "$_hl_resume_runtime/state.json"
+assert_eq "published source-owned agent-work and base refs resume" "0" \
+    "$(_hl_resume_existing)"
+_hl_archive_refs_sha256="$_hl_original_refs_sha256"
+jq -c --arg refs "$_hl_archive_refs_sha256" \
+    '.mirror_refs_sha256 = $refs' "$_hl_resume_runtime/state.json" \
+    > "$_hl_resume_runtime/state.new"
+mv "$_hl_resume_runtime/state.new" "$_hl_resume_runtime/state.json"
+git -C "$_hl_resume_bare" update-ref refs/swarm/base "$_hl_archive_head"
+assert_eq "a published archived repo refuses a changed base" "1" \
+    "$(_hl_resume_existing)"
+git -C "$_hl_resume_bare" update-ref refs/swarm/base "$_hl_archive_base"
+git -C "$_hl_resume_bare" update-ref refs/heads/unexpected "$_hl_archive_head"
+assert_eq "a published archived repo refuses a changed ref inventory" "1" \
+    "$(_hl_resume_existing)"
+git -C "$_hl_resume_bare" update-ref -d refs/heads/unexpected
+git -C "$_hl_resume_bare" symbolic-ref HEAD refs/heads/main
+assert_eq "a published archived repo refuses a changed HEAD" "1" \
+    "$(_hl_resume_existing)"
+git -C "$_hl_resume_bare" symbolic-ref HEAD refs/heads/agent-work
+git -C "$_hl_resume_bare" for-each-ref --sort=refname \
+    --format='%(refname) %(objectname)' \
+    | grep -v -e '^refs/heads/agent-work ' -e '^refs/swarm/base ' \
+    > "$_hl_resume_bare/.swarm-source-refs"
+assert_eq "a published archived repo finishes a manifest-removal crash" "0" \
+    "$(_hl_resume_existing)"
+assert_eq "the recovered source manifest is removed" "no" \
+    "$([ -e "$_hl_resume_bare/.swarm-source-refs" ] && echo yes || echo no)"
 rm -rf "$_hl_resume_bare" "$_hl_resume_runtime"
 rm -rf "$_hl_dir/archive.git" "$_hl_dir/archive-runtime"
 _hl_s256="$_hl_dir/archive-s256"
@@ -4612,6 +4664,42 @@ assert_eq "post-process gets a volume of its own" "true" \
         && echo true || echo false)"
 assert_eq "mounted after docker_args, with the policies and its name" "1" \
     "$(grep -F -- "|run --rm --restart always --name other -d --mount type=bind,src=$V_RT/upstream.git,dst=/upstream " "$V_DIR/log" | grep -cF -- " --mount type=volume,src=${_v_vol:-none},dst=/workspace --label swarm-core.engagement=${_v_eng} --label swarm-core.engagement-token=${_v_tok} --label swarm-core.role=post-process --label swarm-core.profile-index= --label swarm-core.agent-number= --restart no --rm=false --name ${_v_img}-post " || true)"
+
+# Archived recovery is gated like every other join. A stale caller must not
+# publish the staged bare repository before its engagement token is refused.
+v_new
+mkdir -m 700 "$V_RT"
+_v_reprocess_base=$(git -C "$_st_repo" rev-parse HEAD)
+_v_reprocess_head="$_v_reprocess_base"
+git clone -q --bare --no-local "$_st_repo" "$V_RT/upstream.git.new"
+git -C "$_st_repo" for-each-ref --sort=refname \
+    --format='%(refname) %(objectname)' \
+    > "$V_RT/upstream.git.new/.swarm-source-refs"
+_v_reprocess_refs=$(_hl_sha256 \
+    < "$V_RT/upstream.git.new/.swarm-source-refs" | cut -d' ' -f1)
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    prepare_archived_bare_repo "$V_RT/upstream.git.new" \
+        "$_v_reprocess_base" "$_v_reprocess_head"
+)
+jq -cn --arg base "$_v_reprocess_base" --arg head "$_v_reprocess_head" \
+    --arg refs "$_v_reprocess_refs" --arg repo "$_v_checkout" '
+    {schema: "swarm-core.state/v1", project: "start-repo", repo_root: $repo,
+     engagement_id: "archived-e1",
+     engagement_token: "aaaaaaaaaaaaaaaa", docker_daemon: "daemon-a",
+     base_commit: $base, mirror_commit: $head, mirror_refs_sha256: $refs}' \
+    > "$V_STATE"
+_v_rc=0
+_v_out=$(SWARM_ENGAGEMENT_TOKEN=bbbbbbbbbbbbbbbb \
+    SWARM_REPROCESS_BASE="$_v_reprocess_base" \
+    SWARM_REPROCESS_HEAD="$_v_reprocess_head" \
+    SWARM_REPROCESS_REFS_SHA256="$_v_reprocess_refs" \
+    v_run post-process) || _v_rc=$?
+assert_eq "archived post-process with another token is refused" "1" "$_v_rc"
+assert_eq "the refused archived join leaves staging unpublished" "yes|no" \
+    "$([ -d "$V_RT/upstream.git.new" ] && echo yes || echo no)|$(
+        [ -e "$V_RT/upstream.git" ] && echo yes || echo no)"
 
 # --- volume failures stop before any docker run ----------------------
 # Creation fails; the labels read back are not the ones set (another
