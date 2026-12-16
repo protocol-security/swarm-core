@@ -157,10 +157,10 @@ ENVIRONMENT VARIABLES
     SWARM_IMAGE_ID
         Reuse exactly one local immutable image ID of the form
         'sha256:' followed by 64 lowercase hexadecimal digits. The ID and its
-        swarm-core.drivers label must exactly match the sorted, comma-separated
-        set of every driver requested by the swarmfile. A missing image, an
-        abbreviated or differently resolved ID, or a label mismatch fails
-        closed: swarm does not use a tag or rebuild. New engagements persist
+        swarm-core.drivers label must contain every driver requested by the
+        swarmfile. A missing image, an abbreviated or differently resolved ID,
+        or a label missing a requested driver fails closed: swarm does not use
+        a tag or rebuild. New engagements persist
         the validated ID so cleanup and evidence export use that image even if
         the lifecycle tag changes. State written by older releases remains
         compatible.
@@ -1958,7 +1958,7 @@ CONTROL INTERFACE A program that drives engagements (a CI job, a scheduler)
                               at most 200 characters, beginning with an
                               alphanumeric and otherwise containing only
                               alphanumerics, '.', '_', ':' or '-'
-        identifiers           array of at most 256 identifier objects
+        identifiers           array of at most 128 identifier objects
 
     Each identifier has exactly {key,path,source,value}, where key and path
     are nonempty printable strings of at most 200 characters, source is a

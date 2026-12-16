@@ -381,8 +381,36 @@ assert_eq "and the mirror, its name kept" "1" \
     "$(printf '%s\n' "$map" | grep -cF 'mirror "' || true)"
 assert_eq "a mirror name with a space still makes valid refs" "1" \
     "$(printf '%s\n' "$map" | grep -cF 'lib space.git"' || true)"
+
 assert_eq "cleanup says where the refs are" "1" \
     "$(said "Recovery refs: $base/")"
+# A resumed cleanup accepts a complete provider-evidence archive that matches
+# the recorded engagement and proceeds without needing the deleted workspaces.
+setup
+_evidence_token=0123456789abcdef
+swarm_state_update "$RT/state.json" '
+    .engagement_token = $token
+    | .provider_evidence = {
+        schema: "swarm-core.provider-evidence-inventory/v1",
+        expected_agents: ["1"]
+      }
+    | .cleanup = {runs: []}' --arg token "$_evidence_token"
+: > "$RT/provider-evidence.jsonl"
+if command -v sha256sum >/dev/null 2>&1; then
+    _evidence_sha=$(sha256sum < "$RT/provider-evidence.jsonl")
+else
+    _evidence_sha=$(shasum -a 256 < "$RT/provider-evidence.jsonl")
+fi
+_evidence_sha=${_evidence_sha%% *}
+jq -cn --arg engagement e1 --arg token "$_evidence_token" \
+    --arg sha "$_evidence_sha" '
+    {schema: "swarm-core.provider-evidence-archive/v1",
+     engagement: $engagement, token: $token, sha256: $sha}' \
+    > "$RT/provider-evidence.json"
+assert_eq "cleanup resumes with preserved provider evidence" "0" "$(cleanup)"
+assert_eq "the preserved provider evidence remains archived" "yes|yes" \
+    "$(present "$RT/provider-evidence.jsonl")|$(
+        present "$RT/provider-evidence.json")"
 # A second run has nothing left to do.
 assert_eq "cleanup again finds no engagement" "0" "$(cleanup)"
 assert_eq "and says so" "1" "$(said "nothing to clean up")"
@@ -408,20 +436,27 @@ assert_eq "and removes both" "2" \
     "$(grep -cE "^rmi ${P}-agent-keep:(aaaaaaaaaaaa|bbbbbbbbbbbb)\$" "$F/log" \
         || true)"
 
-# A signal while removing keep names leaves the engagement recorded so the
-# next cleanup retries the name instead of orphaning it.
+# A signal while removing keep names comes only after the engagement state is
+# cleared. If that keep name was the immutable image's last reference, a retry
+# must not retain an engagement that points to an image Docker no longer has.
 setup
 _retry_keep="${P}-agent-keep:dddddddddddd"
+_retry_image="sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+swarm_state_update "$RT/state.json" '.image_id = $image_id' \
+    --arg image_id "$_retry_image"
 printf '%s\n' "$_retry_keep" > "$F/images"
+printf '%s\n' "$_retry_image" > "$F/recorded-image-id"
+: > "$F/rmi-removes-recorded"
 : > "$F/rmi-kills-parent"
 _interrupted_keep_rc=$(cleanup)
 assert_eq "interrupted keep-name removal does not succeed" "143" \
     "$_interrupted_keep_rc"
-assert_eq "interrupted keep-name removal keeps the engagement" "e1" \
+assert_eq "keep-name removal starts only after the engagement is cleared" "" \
     "$(jq -r '.engagement_id // empty' "$RT/state.json")"
 rm -f "$F/rmi-kills-parent"
-assert_eq "cleanup retries after interrupted keep-name removal" "0" "$(cleanup)"
-assert_eq "the keep name is attempted again" "2" \
+assert_eq "cleanup after interrupted keep-name removal is complete" "0" \
+    "$(cleanup)"
+assert_eq "the completed engagement does not retry the removed image" "1" \
     "$(grep -c "^rmi ${_retry_keep}\$" "$F/log" || true)"
 
 # A name docker will not drop is only a warning: it holds no engagement data.

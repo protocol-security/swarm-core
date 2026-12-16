@@ -1931,8 +1931,10 @@ assert_eq "signal retry sets the guard only after correction" "true" \
         record_session_stats guard-race.log 900 1
     }
     trap() {
-        builtin trap "$@"
-        if [ "${1:-}" = "_on_signal TERM" ] \
+        local command="${1:-}"
+        shift
+        builtin trap "$command" "$@"
+        if [ "$command" = "_on_signal TERM" ] \
                 && ! $_stats_restore_signalled; then
             _stats_restore_signalled=true
             kill -TERM "$BASHPID"

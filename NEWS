@@ -13,7 +13,8 @@ Unreleased
     responses, tool output, reasoning, and complete provider events. Cap each
     durable workload stream at 1 MiB and stop provider work rather than mark
     evidence clean when another row would exceed it. Validate all rows and
-    ownership before writing output.
+    ownership before writing output, and preserve a complete engagement-scoped
+    archive before cleanup deletes its workspace volumes.
   - Select Codex Daybreak only with
     '"access_program": "daybreak_blue"'; remove CODEX_DAYBREAK. Add the
     swarm-core.control/v1 probe action with a fixed harmless prompt, stable

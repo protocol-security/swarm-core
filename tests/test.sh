@@ -109,9 +109,10 @@ run_all_tests() {
         runtime_skip=1
     else
         local rt_test rt_start rt_elapsed rt_rc
-        for rt_test in runtime_signal_trap.sh runtime_pi.sh \
-                runtime_antigravity.sh runtime_retire.sh runtime_cleanup.sh \
-                runtime_target.sh runtime_mirrors.sh runtime_control.sh; do
+        for rt_test in runtime_evidence.sh runtime_signal_trap.sh \
+                runtime_pi.sh runtime_antigravity.sh runtime_probe.sh \
+                runtime_retire.sh runtime_cleanup.sh runtime_target.sh \
+                runtime_mirrors.sh runtime_control.sh; do
             rt_rc=0
             rt_start=$(date +%s)
             "$TESTS_DIR/$rt_test" || rt_rc=$?
@@ -504,7 +505,9 @@ fi
 
 if $RUN_RUNTIME; then
     rt_rc=0
+    "$TESTS_DIR/runtime_evidence.sh" || rt_rc=1
     "$TESTS_DIR/runtime_signal_trap.sh" || rt_rc=1
+    "$TESTS_DIR/runtime_probe.sh" || rt_rc=1
     "$TESTS_DIR/runtime_retire.sh" || rt_rc=1
     "$TESTS_DIR/runtime_cleanup.sh" || rt_rc=1
     "$TESTS_DIR/runtime_target.sh" || rt_rc=1

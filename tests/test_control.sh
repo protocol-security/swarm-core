@@ -609,10 +609,11 @@ rt_reset "$ENGAGED | .engagement_token = \"bbbbbbbbbbbbbbbb\""
 rc=$(obs)
 assert_eq "another state: another revision" "true" \
     "$([ "$(qr .engagement.revision)" != "$REV1" ] && echo true || echo false)"
-rt_reset "$ENGAGED | .image_id = \"sha256:"$(printf 'a%.0s' {1..64})"\""
+image_id="sha256:$(printf 'a%.0s' {1..64})"
+rt_reset "$ENGAGED | .image_id = \"$image_id\""
 rc=$(obs)
 assert_eq "an immutable engagement image is observable" \
-    "sha256:$(printf 'a%.0s' {1..64})" "$(qr .engagement.image_id)"
+    "$image_id" "$(qr .engagement.image_id)"
 # A target, without and with a base.
 TGT='.target = {repo: "https://example.com/t.git", repo_physical: "x",
     rev: "main", commit: "'"$BASE"'", base_repo: null,

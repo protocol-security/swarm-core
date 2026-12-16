@@ -1160,12 +1160,13 @@ HELP
         [ -e "$f" ] || [ -L "$f" ] || continue
         rm -f "$f" || return 1
     done
-    # No later cleanup path needs the engagement image: all scans and
-    # helper-backed deletions have completed. Drop its keep names before
-    # clearing the engagement so an interrupted removal is retried.
-    cleanup_drop_kept_images
+    # Clear the engagement while its recorded image is still available. A keep
+    # name may be that image's final reference; if clearing state fails, the
+    # retry must still be able to use it. Removing keep names is warning-only
+    # housekeeping after the durable lifecycle transition.
     swarm_state_update "$STATE_FILE" '{schema: .schema, project: .project,
         repo_root: .repo_root}' || return 1
+    cleanup_drop_kept_images
     echo "Cleaned up engagement ${engagement}."
     echo "Recovery refs: ${base}/ (what each s<n> was: git cat-file" \
          "blob ${sources_ref})."
