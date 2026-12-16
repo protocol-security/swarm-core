@@ -396,18 +396,43 @@ write_state_file() {
 
 create_bare_repo() {
     local label="${1:-bare repo}" expected_agents="${2:-}"
-    local archived_base="${3:-}" base daemon
-    local new="${BARE_REPO}.new" format=""
+    local archived_base="${3:-}" archived_head="${4:-}"
+    local archived_refs_sha256="${5:-}"
+    local base daemon source_head source_digest
+    local new="${BARE_REPO}.new" format="" archived=false prepared=false
+    local source_refs="$new/.swarm-source-refs"
+    local destination_refs="$new/.swarm-destination-refs"
     echo "--- Creating ${label} ---"
     # A normal engagement starts from the checkout's HEAD. Reprocessing
-    # imports an archived engagement and names its original base explicitly.
-    if [ -n "$archived_base" ]; then
+    # imports an archived engagement and requires one complete provenance set.
+    if [ -n "$archived_base" ] || [ -n "$archived_head" ] \
+            || [ -n "$archived_refs_sha256" ]; then
+        archived=true
+    fi
+    if $archived; then
+        if [ -z "$archived_base" ] || [ -z "$archived_head" ] \
+                || [ -z "$archived_refs_sha256" ]; then
+            echo "ERROR: archived reprocessing needs an exact base, HEAD, and ref inventory." >&2
+            exit 1
+        fi
         base=$(git -C "$REPO_ROOT" rev-parse --verify --quiet \
             "${archived_base}^{commit}") \
             || { echo "ERROR: ${REPO_ROOT} lacks archived base ${archived_base}." >&2
                  exit 1; }
         [ "$base" = "$archived_base" ] \
             || { echo "ERROR: archived base is not an exact object id." >&2; exit 1; }
+        if ! swarm_target_full_id "$archived_head"; then
+            archived_head=""
+        fi
+        case "$archived_refs_sha256" in
+            ''|*[!0-9a-f]*) archived_refs_sha256="" ;;
+            *) [ "${#archived_refs_sha256}" -eq 64 ] \
+                    || archived_refs_sha256="" ;;
+        esac
+        if [ -z "$archived_head" ] || [ -z "$archived_refs_sha256" ]; then
+            echo "ERROR: archived reprocessing needs an exact HEAD and ref inventory." >&2
+            exit 1
+        fi
     else
         base=$(git -C "$REPO_ROOT" rev-parse --verify --quiet 'HEAD^{commit}') \
             || { echo "ERROR: ${REPO_ROOT} has no commit to start from." >&2
@@ -438,13 +463,53 @@ create_bare_repo() {
         echo "--- Resolving the target ---"
         swarm_target_resolve "$RUNTIME_DIR" "$format" || exit 1
     fi
+    # Verify an archive completely while every output is still staged. A
+    # mismatch leaves no engagement, target snapshot, or published bare repo.
+    if $archived; then
+        if git -C "$REPO_ROOT" fsck --full --no-progress --no-dangling \
+                && git clone --bare --no-local "$REPO_ROOT" "$new" \
+                && git -C "$new" fetch --quiet --no-tags \
+                    --upload-pack='git -c uploadpack.hideRefs=!refs/ -c transfer.hideRefs=!refs/ upload-pack' \
+                    "$REPO_ROOT" '+refs/*:refs/*' \
+                && git -C "$REPO_ROOT" for-each-ref --sort=refname \
+                    --format='%(refname) %(objectname)' > "$source_refs" \
+                && git -C "$new" for-each-ref --sort=refname \
+                    --format='%(refname) %(objectname)' > "$destination_refs" \
+                && cmp -s "$source_refs" "$destination_refs" \
+                && source_head=$(git -C "$REPO_ROOT" rev-parse \
+                    --verify "HEAD^{commit}") \
+                && source_digest=$(
+                    if command -v sha256sum >/dev/null 2>&1; then
+                        sha256sum < "$source_refs"
+                    else
+                        shasum -a 256 < "$source_refs"
+                    fi) \
+                && source_digest=${source_digest%% *} \
+                && [ "$source_head" = "$archived_head" ] \
+                && [ "$source_digest" = "$archived_refs_sha256" ] \
+                && prepare_archived_bare_repo \
+                    "$new" "$base" "$archived_head"; then
+            rm -f "$destination_refs"
+            prepared=true
+        fi
+        rm -f "$destination_refs"
+        if ! $prepared; then
+            rm -f "$source_refs"
+            echo "ERROR: archived provenance does not match ${REPO_ROOT}." >&2
+            rm -rf "$new"
+            swarm_target_scratch_clean "$RUNTIME_DIR"
+            exit 1
+        fi
+    fi
     # The engagement is recorded first, with its target: a run stopped
     # from here on leaves an incomplete engagement (target.git or the
     # bare repo missing, at most upstream.git.new and target scratch),
     # which cleanup preserves and removes.
     SWARM_EVIDENCE_EXPECTED_NUMBERED="$expected_agents" \
-        begin_engagement "$base" "$daemon" "$format" || {
+        begin_engagement "$base" "$daemon" "$format" "$archived_head" \
+            "$archived_refs_sha256" || {
         echo "ERROR: cannot record the engagement in ${STATE_FILE}." >&2
+        rm -rf "$new"
         exit 1
     }
     # The clean-runtime check came first: target.git is not there.
@@ -457,26 +522,10 @@ create_bare_repo() {
     fi
     # Through Git's transport (--no-local), not a copy of the object
     # store. A normal run deliberately drops prior swarm refs. Archived
-    # reprocessing instead imports every verified ref and preserves it.
-    local prepared=false source_refs="$new/.swarm-source-refs"
-    local destination_refs="$new/.swarm-destination-refs"
-    if git clone --bare --no-local "$REPO_ROOT" "$new"; then
-        if [ -n "$archived_base" ]; then
-            if git -C "$new" fetch --quiet --no-tags "$REPO_ROOT" \
-                    '+refs/*:refs/*' \
-                    && git -C "$REPO_ROOT" for-each-ref --sort=refname \
-                        --format='%(refname) %(objectname)' \
-                        > "$source_refs" \
-                    && git -C "$new" for-each-ref --sort=refname \
-                        --format='%(refname) %(objectname)' \
-                        > "$destination_refs" \
-                    && cmp -s "$source_refs" "$destination_refs" \
-                    && prepare_archived_bare_repo "$new" "$base"; then
-                rm -f "$source_refs" "$destination_refs"
-                prepared=true
-            fi
-            rm -f "$source_refs" "$destination_refs"
-        elif prepare_bare_repo "$new" "$base"; then
+    # reprocessing has already imported and verified every ref above.
+    if ! $archived; then
+        if git clone --bare --no-local "$REPO_ROOT" "$new" \
+                && prepare_bare_repo "$new" "$base"; then
             prepared=true
         fi
     fi
@@ -486,6 +535,7 @@ create_bare_repo() {
         rm -rf "$new"
         exit 1
     fi
+    rm -f "$BARE_REPO/.swarm-source-refs"
 }
 
 # Set up the fresh clone DIR for an engagement that starts at BASE.
@@ -518,9 +568,7 @@ prepare_bare_repo() {
 # fresh engagement, every archived ref is input and must remain byte-for-byte
 # addressed by the same object id.
 prepare_archived_bare_repo() {
-    local dir="$1" base="$2" head existing existing_base
-    head=$(git -C "$REPO_ROOT" rev-parse --verify "HEAD^{commit}" 2>/dev/null) \
-        || return 1
+    local dir="$1" base="$2" head="$3" existing existing_base
     git -C "$dir" cat-file -e "${base}^{commit}" || return 1
     git -C "$dir" cat-file -e "${head}^{commit}" || return 1
     existing=$(git -C "$dir" rev-parse --verify \
@@ -532,8 +580,7 @@ prepare_archived_bare_repo() {
     git -C "$dir" update-ref refs/heads/agent-work "$head" || return 1
     git -C "$dir" update-ref refs/swarm/base "$base" || return 1
     git -C "$dir" symbolic-ref HEAD refs/heads/agent-work || return 1
-    git -C "$dir" fsck --no-progress --no-dangling --connectivity-only \
-        || return 1
+    git -C "$dir" fsck --full --no-progress --no-dangling || return 1
     git -C "$dir" config core.sharedRepository world || return 1
     chmod -R a+rwX "$dir" || return 1
 }
@@ -547,7 +594,9 @@ prepare_archived_bare_repo() {
 # records the target, its four base fields null without a base;
 # without, it records none.  Returns 1 if either fails.
 begin_engagement() {
-    local base="$1" daemon="$2" format="${3:-}" id token target image_id=""
+    local base="$1" daemon="$2" format="${3:-}" mirror="${4:-}"
+    local mirror_refs="${5:-}"
+    local id token target image_id=""
     local expected_numbered="${SWARM_EVIDENCE_EXPECTED_NUMBERED:-0}"
     if type -t swarm_image_id_valid >/dev/null 2>&1 \
             && swarm_image_id_valid "${IMAGE_REF:-}"; then
@@ -569,8 +618,14 @@ begin_engagement() {
     # this one (cleanup drops it too).
     swarm_state_update "$STATE_FILE" \
         "${target} | .engagement_id = \$id | .engagement_started_at = \$at
-         | .base_commit = \$base | .docker_daemon = \$daemon
-         | .engagement_token = \$token
+         | .base_commit = \$base
+         | if (\$mirror | length) == 0 then
+             del(.mirror_commit, .mirror_refs_sha256)
+           else
+             .mirror_commit = \$mirror
+             | .mirror_refs_sha256 = \$mirror_refs
+           end
+         | .docker_daemon = \$daemon | .engagement_token = \$token
          | .provider_evidence = {
              schema: \"swarm-core.provider-evidence-inventory/v1\",
              expected_agents: [range(1; \$expected_numbered + 1) | tostring]
@@ -579,8 +634,9 @@ begin_engagement() {
            else .image_id = \$image_id end
          | del(.harvested, .harvest_pending)" \
         --arg id "$id" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        --arg base "$base" --arg daemon "$daemon" --arg token "$token" \
-        --arg image_id "$image_id" \
+        --arg base "$base" --arg mirror "$mirror" \
+        --arg mirror_refs "$mirror_refs" --arg daemon "$daemon" \
+        --arg token "$token" --arg image_id "$image_id" \
         --argjson expected_numbered "$expected_numbered" \
         --arg repo "${TARGET_REPO:-}" \
         --arg repo_physical "${SWARM_TARGET_REPO_PHYSICAL:-}" \
@@ -700,6 +756,118 @@ engagement_base() {
     esac
 }
 
+# Print the commit whose submodule topology the containers check out. Archived
+# post-processing uses its restored HEAD while harvest ancestry keeps BASE.
+engagement_mirror_commit() {
+    local state commit
+    state=$(swarm_state_read "$STATE_FILE") || return 1
+    commit=$(printf '%s' "$state" | jq -r '.mirror_commit // .base_commit // empty') \
+        || return 1
+    case "${#commit}:${commit}" in
+        40:*[!0123456789abcdef]*|64:*[!0123456789abcdef]*) return 1 ;;
+        40:*|64:*) printf '%s' "$commit" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Refuse an archived reprocess join unless the retained runtime records the
+# same immutable inputs the caller restored.
+engagement_reprocess_match() {
+    local state
+    state=$(swarm_state_read "$STATE_FILE") || return 1
+    if ! printf '%s' "$state" | jq -e \
+            --arg base "$SWARM_REPROCESS_BASE" \
+            --arg head "$SWARM_REPROCESS_HEAD" \
+            --arg refs "$SWARM_REPROCESS_REFS_SHA256" '
+                .base_commit == $base
+                and .mirror_commit == $head
+                and .mirror_refs_sha256 == $refs
+            ' >/dev/null; then
+        echo "ERROR: archived reprocessing inputs do not match the recorded engagement." >&2
+        return 1
+    fi
+}
+
+# create_bare_repo records the engagement immediately before publishing its
+# already-verified staged repository. Recover that one crash boundary only
+# when its retained source-ref manifest and prepared refs still match.
+resume_archived_bare_repo() {
+    local new="${BARE_REPO}.new" source expected actual digest rc=0 ok=false
+    local has_target target_prep="" candidate
+    has_target=$(swarm_state_read "$STATE_FILE" | jq -r 'has("target")') \
+        || return 1
+    if [ "$has_target" = true ] \
+            && [ ! -e "$RUNTIME_DIR/target.git" ] \
+            && [ ! -L "$RUNTIME_DIR/target.git" ]; then
+        for candidate in "$RUNTIME_DIR"/.target-prep.*; do
+            [ -e "$candidate" ] || [ -L "$candidate" ] || continue
+            if [ -n "$target_prep" ]; then
+                echo "ERROR: the recorded archived engagement has ambiguous target staging." >&2
+                return 1
+            fi
+            target_prep="$candidate"
+        done
+        if [ -z "$target_prep" ] || [ -L "$target_prep" ] \
+                || [ ! -d "$target_prep" ] \
+                || ! mv "$target_prep" "$RUNTIME_DIR/target.git"; then
+            echo "ERROR: the recorded archived engagement has no complete target staging." >&2
+            return 1
+        fi
+    fi
+    if [ "$has_target" = true ] \
+            && ! swarm_target_join_check "$STATE_FILE" "$RUNTIME_DIR"; then
+        return 1
+    fi
+    if [ -e "$BARE_REPO" ] || [ -L "$BARE_REPO" ]; then
+        return 0
+    fi
+    source="$new/.swarm-source-refs"
+    if [ ! -d "$new" ] || [ -L "$new" ] \
+            || [ ! -f "$source" ] || [ -L "$source" ]; then
+        echo "ERROR: the recorded archived engagement has no complete staged bare repo." >&2
+        return 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(sha256sum < "$source") || return 1
+    else
+        digest=$(shasum -a 256 < "$source") || return 1
+    fi
+    digest=${digest%% *}
+    if [ "$digest" != "$SWARM_REPROCESS_REFS_SHA256" ]; then
+        echo "ERROR: the staged archived ref manifest does not match the recorded engagement." >&2
+        return 1
+    fi
+    expected=$(mktemp "$RUNTIME_DIR/.reprocess-expected.XXXXXX") || return 1
+    actual=$(mktemp "$RUNTIME_DIR/.reprocess-actual.XXXXXX") || {
+        rm -f "$expected"
+        return 1
+    }
+    LC_ALL=C grep -v \
+        -e '^refs/heads/agent-work ' -e '^refs/swarm/base ' \
+        "$source" > "$expected" || rc=$?
+    if [ "$rc" -le 1 ]; then
+        printf '%s %s\n%s %s\n' \
+            refs/heads/agent-work "$SWARM_REPROCESS_HEAD" \
+            refs/swarm/base "$SWARM_REPROCESS_BASE" >> "$expected"
+        LC_ALL=C sort -o "$expected" "$expected" \
+            && git -C "$new" for-each-ref --sort=refname \
+                --format='%(refname) %(objectname)' > "$actual" \
+            && cmp -s "$expected" "$actual" \
+            && [ "$(git -C "$new" symbolic-ref HEAD 2>/dev/null)" \
+                = refs/heads/agent-work ] \
+            && [ "$(git -C "$new" rev-parse --verify "HEAD^{commit}" \
+                2>/dev/null)" = "$SWARM_REPROCESS_HEAD" ] \
+            && git -C "$new" fsck --full --no-progress --no-dangling \
+            && ok=true
+    fi
+    rm -f "$expected" "$actual"
+    if ! $ok || ! mv "$new" "$BARE_REPO"; then
+        echo "ERROR: the staged archived bare repo is incomplete or changed." >&2
+        return 1
+    fi
+    rm -f "$BARE_REPO/.swarm-source-refs"
+}
+
 # Refuse, before an engagement is created, what the submodule mirrors
 # could not give the containers (swarm_mirrors_preflight), so that the
 # advice "then start again" works.
@@ -714,15 +882,16 @@ mirror_preflight() {
 # makes again the ones gone and adds the ones initialized on the host
 # since.
 mirror_submodules() {
-    local base
-    # The containers check out the submodule commits the engagement's
-    # base records.
-    base=$(engagement_base) || {
-        echo "ERROR: ${STATE_FILE} records no base commit." >&2
+    local mirror
+    # The containers check out the submodule commits the recorded mirror
+    # commit names. This is the engagement base normally and the restored
+    # archived HEAD for post-process-only reprocessing.
+    mirror=$(engagement_mirror_commit) || {
+        echo "ERROR: ${STATE_FILE} records no mirror commit." >&2
         exit 1
     }
     cd "$REPO_ROOT"
-    swarm_mirrors_make "$REPO_ROOT" "$MIRROR_DIR" "$base" "${1:-}" \
+    swarm_mirrors_make "$REPO_ROOT" "$MIRROR_DIR" "$mirror" "${1:-}" \
         || exit 1
 }
 
@@ -730,12 +899,13 @@ mirror_submodules() {
 # once every mirror its manifest lists is there (swarm_mirrors_ready);
 # none when the engagement has nothing to mirror.
 mirror_volume_args() {
-    local base
-    base=$(engagement_base) || {
-        echo "ERROR: ${STATE_FILE} records no base commit." >&2
+    local mirror
+    mirror=$(engagement_mirror_commit) || {
+        echo "ERROR: ${STATE_FILE} records no mirror commit." >&2
         return 1
     }
-    swarm_mirrors_mount_args "$REPO_ROOT" "$MIRROR_DIR" "$base" || return 1
+    swarm_mirrors_mount_args "$REPO_ROOT" "$MIRROR_DIR" "$mirror" \
+        || return 1
     MIRROR_ARGS=(${SWARM_MIRROR_ARGS[@]+"${SWARM_MIRROR_ARGS[@]}"})
 }
 
@@ -1788,7 +1958,7 @@ cmd_wait() {
 cmd_post_process() {
     local pp_prompt pp_model pp_base_url pp_api_key pp_effort pp_auth
     local pp_auth_token pp_tag pp_driver pp_max_idle pp_setup pp_image_id
-    local pp_access_program
+    local pp_access_program reprocess_requested=false
     pp_prompt=$(jq -r '.post_process.prompt // empty' "$CONFIG_FILE")
     pp_max_idle=$(jq -r '.post_process.max_idle // .max_idle // 3' "$CONFIG_FILE")
     pp_model=$(jq -r '.post_process.model // "claude-opus-4-6"' "$CONFIG_FILE")
@@ -1836,9 +2006,25 @@ cmd_post_process() {
     docker_args_load
     prepare_runtime
     local NAME="${IMAGE_NAME}-post" pp_state pp_engaged
+    if [ "${SWARM_REPROCESS_BASE+x}" = x ] \
+            || [ "${SWARM_REPROCESS_HEAD+x}" = x ] \
+            || [ "${SWARM_REPROCESS_REFS_SHA256+x}" = x ]; then
+        reprocess_requested=true
+        if [ -z "${SWARM_REPROCESS_BASE:-}" ] \
+                || [ -z "${SWARM_REPROCESS_HEAD:-}" ] \
+                || [ -z "${SWARM_REPROCESS_REFS_SHA256:-}" ]; then
+            echo "ERROR: archived reprocessing needs an exact base, HEAD, and ref inventory." >&2
+            exit 1
+        fi
+    fi
     # The state decides: a recorded engagement is joined, never made
     # again, and only a complete one is joined.
     pp_engaged=$(swarm_engagement_recorded "$STATE_FILE") || exit 1
+    if $reprocess_requested && [ -n "$pp_engaged" ]; then
+        engagement_reprocess_match || exit 1
+        resume_archived_bare_repo || exit 1
+        mirror_submodules missing
+    fi
     if [ -z "$pp_engaged" ]; then
         # A token names an engagement to join, never a new one.
         if [ -n "${SWARM_ENGAGEMENT_TOKEN:-}" ]; then
@@ -1855,7 +2041,9 @@ cmd_post_process() {
         mirror_preflight
         build_image
         create_bare_repo "bare repo for post-process" "" \
-            "${SWARM_REPROCESS_BASE:-}"
+            "${SWARM_REPROCESS_BASE:-}" \
+            "${SWARM_REPROCESS_HEAD:-}" \
+            "${SWARM_REPROCESS_REFS_SHA256:-}"
         mirror_submodules
     else
         swarm_engagement_join "$STATE_FILE" || exit 1
@@ -2001,18 +2189,18 @@ cmd_post_process() {
         break
     done
 
-    # Capture container exit code BEFORE harvest. Harvest runs unconditionally
-    # so a crashed agent's in-flight commits still land locally (best-effort
-    # recovery), but we propagate the failure upward so callers (CI workflows,
-    # daemons) can refuse to publish partial state.
+    # Capture the container exit code before an ordinary harvest. Archived
+    # reprocessing leaves harvest to its orchestrator so that it can
+    # checkpoint the workspace provenance around that mutation.
     local exit_code
     exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$pp_id" \
         2>/dev/null || echo "1")
 
-    echo ""
-    echo "--- Harvesting results ---"
-    "$SWARM_DIR/libexec/harvest"
-
+    if ! $reprocess_requested; then
+        echo ""
+        echo "--- Harvesting results ---"
+        "$SWARM_DIR/libexec/harvest"
+    fi
     if [ "$exit_code" -ne 0 ]; then
         echo "WARNING: post-process container exited with code ${exit_code};" \
              "any commits harvested may represent partial state." >&2

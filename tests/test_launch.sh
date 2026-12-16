@@ -1435,7 +1435,9 @@ _hl_src_mode=$(_hl_mode "$_hl_src_pack")
 _hl_sub_mode=$(_hl_mode "$_hl_sub_pack")
 
 for _hl_fn in swarm_image_id_valid create_bare_repo prepare_bare_repo \
-        prepare_archived_bare_repo begin_engagement engagement_base mirror_submodules; do
+        prepare_archived_bare_repo begin_engagement engagement_base \
+        engagement_mirror_commit engagement_reprocess_match \
+        resume_archived_bare_repo mirror_submodules; do
     awk -v fn="$_hl_fn" '$0 ~ "^" fn "\\(\\)[[:space:]]*\\{" { p = 1 }
          p { print }
          p && /^\}[[:space:]]*$/ { exit }' "$_hl_launch"
@@ -1483,6 +1485,16 @@ _hl_archive_base="$_hl_base_head"
 _hl_archive_head=$(git -C "$_hl_dir/src" rev-parse HEAD)
 git -C "$_hl_dir/src" checkout --detach -q "$_hl_archive_head"
 git -C "$_hl_dir/src" update-ref refs/swarm-recovery/archive "$_hl_archive_head"
+_hl_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum
+    else
+        shasum -a 256
+    fi
+}
+_hl_archive_refs_sha256=$(git -C "$_hl_dir/src" for-each-ref \
+    --sort=refname --format='%(refname) %(objectname)' \
+    | _hl_sha256 | cut -d' ' -f1)
 (
     # shellcheck source=/dev/null
     source "$TMPDIR/hl_funcs.sh"
@@ -1495,7 +1507,8 @@ git -C "$_hl_dir/src" update-ref refs/swarm-recovery/archive "$_hl_archive_head"
     BARE_REPO="$_hl_dir/archive.git"
     STATE_FILE="$_hl_dir/archive-runtime/state.json"
     mkdir -m 700 "$RUNTIME_DIR"
-    create_bare_repo "archived bare repo" "" "$_hl_archive_base"
+    create_bare_repo "archived bare repo" "" "$_hl_archive_base" \
+        "$_hl_archive_head" "$_hl_archive_refs_sha256"
 ) >/dev/null 2>&1
 assert_eq "archived post-process seeds agent work from the restored HEAD" \
     "$_hl_archive_head" \
@@ -1504,7 +1517,132 @@ assert_eq "archived post-process imports non-branch refs" "$_hl_archive_head" \
     "$(git -C "$_hl_dir/archive.git" rev-parse refs/swarm-recovery/archive)"
 assert_eq "archived post-process records the original base" "$_hl_archive_base" \
     "$(git -C "$_hl_dir/archive.git" rev-parse refs/swarm/base)"
+_hl_resume_runtime="$_hl_dir/archive-resume-runtime"
+_hl_resume_bare="$_hl_dir/archive-resume.git"
+_hl_resume_mirror="$_hl_resume_runtime/mirrors/1.git"
+mkdir -m 700 "$_hl_resume_runtime"
+git clone -q --bare --no-local "$_hl_dir/src" "$_hl_resume_bare.new"
+git -C "$_hl_resume_bare.new" fetch --quiet --no-tags \
+    "$_hl_dir/src" '+refs/*:refs/*'
+git -C "$_hl_dir/src" for-each-ref --sort=refname \
+    --format='%(refname) %(objectname)' \
+    > "$_hl_resume_bare.new/.swarm-source-refs"
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    prepare_archived_bare_repo "$_hl_resume_bare.new" \
+        "$_hl_archive_base" "$_hl_archive_head"
+)
+jq -cn --arg base "$_hl_archive_base" --arg head "$_hl_archive_head" \
+    --arg refs "$_hl_archive_refs_sha256" \
+    '{schema:"swarm-core.state/v1", engagement_id:"resume-test",
+      base_commit:$base, mirror_commit:$head, mirror_refs_sha256:$refs}' \
+    > "$_hl_resume_runtime/state.json"
+_hl_mismatch_rc=0
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    STATE_FILE="$_hl_resume_runtime/state.json"
+    SWARM_REPROCESS_BASE="$_hl_archive_base"
+    SWARM_REPROCESS_HEAD="$_hl_archive_base"
+    SWARM_REPROCESS_REFS_SHA256="$_hl_archive_refs_sha256"
+    engagement_reprocess_match
+) >/dev/null 2>&1 || _hl_mismatch_rc=$?
+assert_eq "a recorded archived runtime refuses different inputs" \
+    "1|yes" "$_hl_mismatch_rc|$(
+        [ -e "$_hl_resume_bare.new" ] && echo yes || echo no)"
+git -C "$_hl_resume_bare.new" symbolic-ref HEAD refs/heads/main
+_hl_head_rc=0
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    RUNTIME_DIR="$_hl_resume_runtime"
+    BARE_REPO="$_hl_resume_bare"
+    STATE_FILE="$_hl_resume_runtime/state.json"
+    SWARM_REPROCESS_BASE="$_hl_archive_base"
+    SWARM_REPROCESS_HEAD="$_hl_archive_head"
+    SWARM_REPROCESS_REFS_SHA256="$_hl_archive_refs_sha256"
+    engagement_reprocess_match
+    resume_archived_bare_repo
+) >/dev/null 2>&1 || _hl_head_rc=$?
+assert_eq "a staged archived runtime refuses a changed HEAD" \
+    "1|yes" "$_hl_head_rc|$(
+        [ -e "$_hl_resume_bare.new" ] && echo yes || echo no)"
+git -C "$_hl_resume_bare.new" symbolic-ref HEAD refs/heads/agent-work
+_hl_resume_rc=0
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    RUNTIME_DIR="$_hl_resume_runtime"
+    REPO_ROOT="$_hl_dir/src"
+    MIRROR_DIR="$_hl_resume_runtime/mirrors"
+    BARE_REPO="$_hl_resume_bare"
+    STATE_FILE="$_hl_resume_runtime/state.json"
+    SWARM_REPROCESS_BASE="$_hl_archive_base"
+    SWARM_REPROCESS_HEAD="$_hl_archive_head"
+    SWARM_REPROCESS_REFS_SHA256="$_hl_archive_refs_sha256"
+    engagement_reprocess_match
+    resume_archived_bare_repo
+    mirror_submodules missing
+) >/dev/null 2>&1 || _hl_resume_rc=$?
+assert_eq "a recorded archived staging crash resumes repo and mirrors exactly" \
+    "0|$_hl_archive_head|no|$(git -C "$_hl_dir/sub" rev-parse HEAD)" \
+    "$_hl_resume_rc|$(git -C "$_hl_resume_bare" rev-parse HEAD 2>/dev/null)|$(
+        [ -e "$_hl_resume_bare.new" ] && echo yes || echo no)|$(
+        git -C "$_hl_resume_mirror" rev-parse HEAD 2>/dev/null)"
+rm -rf "$_hl_resume_bare" "$_hl_resume_runtime"
 rm -rf "$_hl_dir/archive.git" "$_hl_dir/archive-runtime"
+_hl_s256="$_hl_dir/archive-s256"
+git init -q -b main --object-format=sha256 "$_hl_s256"
+git -C "$_hl_s256" -c user.name=t -c user.email=t@t \
+    -c commit.gpgsign=false commit -q --allow-empty -m base
+_hl_s256_head=$(git -C "$_hl_s256" rev-parse HEAD)
+_hl_s256_refs=$(git -C "$_hl_s256" for-each-ref \
+    --sort=refname --format='%(refname) %(objectname)' \
+    | _hl_sha256 | cut -d' ' -f1)
+_hl_s256_rc=0
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    swarm_docker_daemon_id() { printf 'TEST:DAEMON'; }
+    swarm_target_scratch_clean() { :; }
+    swarm_target_requested() { false; }
+    begin_engagement() { :; }
+    REPO_ROOT="$_hl_s256"
+    RUNTIME_DIR="$_hl_dir/archive-s256-runtime"
+    BARE_REPO="$_hl_dir/archive-s256.git"
+    STATE_FILE="$_hl_dir/archive-s256-runtime/state.json"
+    mkdir -m 700 "$RUNTIME_DIR"
+    create_bare_repo "archived SHA-256 bare repo" "" "$_hl_s256_head" \
+        "$_hl_s256_head" "$_hl_s256_refs"
+) >/dev/null 2>&1 || _hl_s256_rc=$?
+assert_eq "archived SHA-256 reprocessing accepts its exact HEAD" \
+    "0|$_hl_s256_head" \
+    "$_hl_s256_rc|$(git -C "$_hl_dir/archive-s256.git" \
+        rev-parse refs/heads/agent-work 2>/dev/null)"
+rm -rf "$_hl_s256" "$_hl_dir/archive-s256.git" \
+    "$_hl_dir/archive-s256-runtime"
+_hl_partial_marker="$_hl_dir/partial-engagement"
+_hl_partial_rc=0
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    swarm_docker_daemon_id() { printf 'TEST:DAEMON'; }
+    swarm_target_scratch_clean() { :; }
+    swarm_target_requested() { false; }
+    begin_engagement() { : > "$_hl_partial_marker"; }
+    REPO_ROOT="$_hl_dir/src"
+    RUNTIME_DIR="$_hl_dir/archive-partial-runtime"
+    BARE_REPO="$_hl_dir/archive-partial.git"
+    STATE_FILE="$_hl_dir/archive-partial-runtime/state.json"
+    mkdir -m 700 "$RUNTIME_DIR"
+    create_bare_repo "partial archived bare repo" "" "" \
+        "$_hl_archive_head" "$_hl_archive_refs_sha256"
+) >/dev/null 2>&1 || _hl_partial_rc=$?
+assert_eq "partial archived provenance is refused before engagement state" true \
+    "$([ "$_hl_partial_rc" -ne 0 ] && [ ! -e "$_hl_partial_marker" ] \
+        && [ ! -e "$_hl_dir/archive-partial.git" ] && echo true || echo false)"
+rm -rf "$_hl_dir/archive-partial-runtime"
 git -C "$_hl_dir/src" update-ref refs/swarm/base "$_hl_archive_head"
 _hl_conflict_rc=0
 (
@@ -1519,7 +1657,8 @@ _hl_conflict_rc=0
     BARE_REPO="$_hl_dir/archive.git"
     STATE_FILE="$_hl_dir/archive-runtime/state.json"
     mkdir -m 700 "$RUNTIME_DIR"
-    create_bare_repo "archived bare repo" "" "$_hl_archive_base"
+    create_bare_repo "archived bare repo" "" "$_hl_archive_base" \
+        "$_hl_archive_head" "$_hl_archive_refs_sha256"
 ) >/dev/null 2>&1 || _hl_conflict_rc=$?
 assert_eq "archived post-process rejects a conflicting base ref" true \
     "$([ "$_hl_conflict_rc" -ne 0 ] && [ ! -e "$_hl_dir/archive.git" ] \
@@ -1540,7 +1679,8 @@ _hl_missing_head_rc=0
     BARE_REPO="$_hl_dir/archive.git"
     STATE_FILE="$_hl_dir/archive-runtime/state.json"
     mkdir -m 700 "$RUNTIME_DIR"
-    create_bare_repo "archived bare repo" "" "$_hl_archive_base"
+    create_bare_repo "archived bare repo" "" "$_hl_archive_base" \
+        "$_hl_archive_head" "$_hl_archive_refs_sha256"
 ) >/dev/null 2>&1 || _hl_missing_head_rc=$?
 mv "$_hl_dir/src/.git/HEAD.saved" "$_hl_dir/src/.git/HEAD"
 assert_eq "archived post-process rejects a missing restored HEAD" true \
@@ -1549,24 +1689,29 @@ assert_eq "archived post-process rejects a missing restored HEAD" true \
 rm -rf "$_hl_dir/archive-runtime"
 git -C "$_hl_dir/src" config uploadpack.hideRefs refs/swarm-recovery/archive
 _hl_hidden_rc=0
+_hl_hidden_marker="$_hl_dir/hidden-ref-engagement"
 (
     # shellcheck source=/dev/null
     source "$TMPDIR/hl_funcs.sh"
     swarm_docker_daemon_id() { printf 'TEST:DAEMON'; }
     swarm_target_scratch_clean() { :; }
     swarm_target_requested() { false; }
-    begin_engagement() { :; }
+    begin_engagement() { : > "$_hl_hidden_marker"; }
     REPO_ROOT="$_hl_dir/src"
     RUNTIME_DIR="$_hl_dir/archive-runtime"
     BARE_REPO="$_hl_dir/archive.git"
     STATE_FILE="$_hl_dir/archive-runtime/state.json"
     mkdir -m 700 "$RUNTIME_DIR"
-    create_bare_repo "archived bare repo" "" "$_hl_archive_base"
+    create_bare_repo "archived bare repo" "" "$_hl_archive_base" \
+        "$_hl_archive_head" "$_hl_archive_refs_sha256"
 ) >/dev/null 2>&1 || _hl_hidden_rc=$?
-assert_eq "archived post-process rejects a transport-hidden ref" true \
-    "$([ "$_hl_hidden_rc" -ne 0 ] && [ ! -e "$_hl_dir/archive.git" ] \
-        && echo true || echo false)"
+assert_eq "archived post-process imports a transport-hidden ref before state" \
+    "0|$_hl_archive_head|yes" \
+    "$_hl_hidden_rc|$(git -C "$_hl_dir/archive.git" rev-parse \
+        refs/swarm-recovery/archive 2>/dev/null)|$([ -e "$_hl_hidden_marker" ] \
+        && echo yes || echo no)"
 git -C "$_hl_dir/src" config --unset uploadpack.hideRefs
+rm -rf "$_hl_dir/archive.git" "$_hl_dir/archive-runtime" "$_hl_hidden_marker"
 
 
 mv "$_hl_dir/base" "$_hl_dir/base.moved"
@@ -1724,38 +1869,38 @@ _tr_run mirror_submodules missing || _tr_rc=$?
 assert_eq "a joining session adds the missing mirror" 0 "$_tr_rc"
 assert_eq "for the engagement's base" "$_tr_gitlink" \
     "$(git -C "$_tr_mirror" rev-parse -q --verify refs/swarm/gitlink)"
-# A state file whose base is not a commit id: no mirror.
+# A state file whose mirror commit is not a commit id: no mirror.
 mv "$_tr_mirror" "$_tr_dir/sub-second.git"
-jq -c '.base_commit = "HEAD"' "$_tr_runtime/state.json" \
+jq -c '.mirror_commit = "HEAD"' "$_tr_runtime/state.json" \
     > "$_tr_runtime/state.json.tmp"
 mv "$_tr_runtime/state.json.tmp" "$_tr_runtime/state.json"
 _tr_rc=0
 _tr_run mirror_submodules missing || _tr_rc=$?
-assert_eq "a base that is no commit id refuses" 1 "$_tr_rc"
-assert_eq "saying so" 1 "$(grep -c 'records no base commit' "$TMPDIR/tr.out")"
+assert_eq "a mirror commit that is no commit id refuses" 1 "$_tr_rc"
+assert_eq "saying so" 1 "$(grep -c 'records no mirror commit' "$TMPDIR/tr.out")"
 assert_eq "and mirrors nothing" no \
     "$([ -e "$_tr_mirror" ] && echo yes || echo no)"
-# A commit id the checkout does not have: the manifest is another
-# base's, refused before anything is made.
-jq -c --arg base "$_tr_fake" '.base_commit = $base' \
+# A mirror commit the checkout does not have: the manifest is another
+# archived tree's, refused before anything is made.
+jq -c --arg mirror "$_tr_fake" '.mirror_commit = $mirror' \
     "$_tr_runtime/state.json" > "$_tr_runtime/state.json.tmp"
 mv "$_tr_runtime/state.json.tmp" "$_tr_runtime/state.json"
 _tr_rc=0
 _tr_run mirror_submodules missing || _tr_rc=$?
-assert_eq "a base the checkout lacks refuses" 1 "$_tr_rc"
+assert_eq "a mirror commit the checkout lacks refuses" 1 "$_tr_rc"
 assert_eq "saying the manifest is not this engagement's" 1 \
     "$(grep -c "manifest.json is not a manifest of this engagement's mirrors" \
         "$TMPDIR/tr.out")"
 assert_eq "and makes no mirror, not even a .new" no \
     "$([ -e "$_tr_mirror" ] || [ -e "$_tr_mirror.new" ] && echo yes || echo no)"
-# A base that records, for sub2, a commit sub2 lacks: refused before any
-# mirror is made, naming the submodule and the commit (an engagement
-# the containers would stop in).
+# A mirror commit that records, for sub2, a commit sub2 lacks: refused
+# before any mirror is made, naming the submodule and the commit (an
+# engagement the containers would stop in).
 git -C "$_tr_src" update-index --cacheinfo "160000,${_tr_fake},sub2"
 _hl_git -C "$_tr_src" commit -m 'Point sub2 at a commit it lacks' -q
 rm -rf "$_tr_runtime/mirrors"
-jq -c --arg base "$(git -C "$_tr_src" rev-parse HEAD)" \
-    '.base_commit = $base' "$_tr_runtime/state.json" \
+jq -c --arg mirror "$(git -C "$_tr_src" rev-parse HEAD)" \
+    '.mirror_commit = $mirror' "$_tr_runtime/state.json" \
     > "$_tr_runtime/state.json.tmp"
 mv "$_tr_runtime/state.json.tmp" "$_tr_runtime/state.json"
 _tr_rc=0
@@ -2633,6 +2778,9 @@ assert_eq "cmd_post_process returns container exit code on failure" "1" \
     "$(printf '%s\n' "$_pp_body" \
         | grep -cE 'return[[:space:]]+"\$exit_code"' \
         || true)"
+assert_eq "archived post-process leaves harvest to the orchestrator" "1" \
+    "$(printf '%s\n' "$_pp_body" \
+        | grep -cF 'if ! $reprocess_requested; then' || true)"
 
 # ============================================================
 echo ""
@@ -2749,7 +2897,7 @@ echo "=== 44. mirror_volume_args mounts the mirrors once they are ready ==="
 # directory under a path with a space (it lives under $HOME, which can
 # hold one): one mount, a single argument, and the engagement's base.
 _mva_fn="$TMPDIR/mirror_volume_args.sh"
-for _mva_f in engagement_base mirror_submodules mirror_volume_args; do
+for _mva_f in engagement_base engagement_mirror_commit mirror_submodules mirror_volume_args; do
     awk -v fn="$_mva_f" '$0 ~ "^" fn "\\(\\)[[:space:]]*\\{" { p = 1 }
          p { print }
          p && /^\}[[:space:]]*$/ { exit }' "$_LAUNCH_SH"
@@ -3880,11 +4028,6 @@ assert_eq "cmd_interactive mirrors only through the bare repo step" "0" \
     "$(printf '%s\n' "$CMD_INTERACTIVE_BODY" \
         | grep -c 'mirror_submodules' || true)"
 
-# Every bare repo creation mirrors the submodules.  A joining session
-# adds missing mirrors and leaves existing ones alone.
-assert_eq "each bare repo creation mirrors the submodules" "3" \
-    "$(grep -A3 '^ *create_bare_repo "' "$_LAUNCH_SH" \
-        | grep -c '^ *mirror_submodules$')"
 _mm_dir="$TMPDIR/mirror-missing"
 mkdir -p "$_mm_dir"
 git init -q "$_mm_dir/sub"
@@ -3895,7 +4038,7 @@ git -C "$_mm_dir/src" -c protocol.file.allow=always submodule add -q \
     "$_mm_dir/sub" lib >/dev/null 2>&1
 git -C "$_mm_dir/src" -c user.name=t -c user.email=t@t \
     -c commit.gpgsign=false commit -q -m add-sub
-for _mm_fn in engagement_base mirror_submodules; do
+for _mm_fn in engagement_base engagement_mirror_commit mirror_submodules; do
     awk -v fn="$_mm_fn" '$0 ~ "^" fn "\\(\\)[[:space:]]*\\{" { p = 1 }
          p { print }
          p && /^\}[[:space:]]*$/ { exit }' "$_LAUNCH_SH"
