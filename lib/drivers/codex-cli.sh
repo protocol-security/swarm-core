@@ -305,54 +305,131 @@ agent_detect_fatal() {
 agent_failure_evidence() {
     local logfile="$1" exit_code="${2:-0}"
     local auth_json="${CODEX_AUTH_JSON:-${HOME}/.codex/auth.json}"
-    local events terminal selected source message masked identifiers sessions evidence
+    local summary terminal selected source message masked identifiers sessions evidence
+    local secrets stderr_capture stderr_line stderr_identifiers
+    local stderr_message="provider request failed"
 
-    events=$(jq -sR -c '[splits("\n") | fromjson?]' "$logfile" \
-        2>/dev/null || printf '[]')
-    terminal=$(jq -c '
-        [to_entries[]
-         | select(.value.type == "turn.failed"
-                  or .value.type == "error"
-                  or .value.type == "turn.completed")]
-        | last // empty
-    ' <<< "$events" 2>/dev/null || true)
-    selected=$(jq -c '
-        select(.value.type == "turn.failed" or .value.type == "error")
-    ' <<< "$terminal" 2>/dev/null || true)
+    secrets=$(_provider_secret_values "$auth_json")
+    summary=$(jq -Rcn --argjson secrets "$secrets" '
+      def token_shaped:
+        test("(?i)^(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})$");
+      def json_path($path):
+        reduce $path[] as $part
+          ("";
+           if ($part | type) == "number" then . + "[" + ($part | tostring) + "]"
+           elif ($part | test("^[A-Za-z_][A-Za-z0-9_-]*$"))
+           then . + "." + $part
+           else . + "[" + ($part | tojson) + "]"
+           end);
+      def identifier_entries($event; $source):
+        [$event
+         | paths(scalars) as $path
+         | ($path[-1] | tostring) as $key
+         | ($key | ascii_downcase | gsub("[ _-]"; "")) as $normalized
+         | select($normalized == "requestid"
+                  or $normalized == "xrequestid"
+                  or $normalized == "traceid"
+                  or $normalized == "cfray")
+         | getpath($path)
+         | select(type == "string" and length > 0 and length <= 200)
+         | select(test("[[:cntrl:]]") | not)
+         | . as $value
+         | ({key: $key, path: json_path($path), source: $source}
+            + if (($secrets | index($value)) != null or ($value | token_shaped))
+              then {omitted: "credential_like"}
+              else {value: $value}
+              end)];
+      reduce inputs as $line
+        ({identifiers: [], sessions: [], terminal: null, selected: null,
+          malformed: 0};
+         ($line | try fromjson catch null) as $event
+         | if $event == null
+           then .malformed += 1
+           else
+             ($event.type // "") as $source
+             | if $source == "thread.started"
+                    and ($event.thread_id | type) == "string"
+                    and ($event.thread_id | length) > 0
+                    and ($event.thread_id | length) <= 200
+                    and (($event.thread_id | test("[[:cntrl:]]")) | not)
+               then .sessions += [$event.thread_id]
+               else .
+               end
+             | .identifiers += identifier_entries($event; $source)
+             | if (.identifiers | length) > 128
+               then error("too many provider identifiers")
+               else .
+               end
+             | if ($source == "turn.failed"
+                   or $source == "error"
+                   or $source == "turn.completed")
+               then .terminal = $source
+               | .malformed = 0
+               | .selected = (
+                   if $source == "turn.failed" or $source == "error"
+                   then {source: $source, event: $event,
+                         identifiers: .identifiers, sessions: .sessions}
+                   else null
+                   end)
+               else .
+               end
+           end)
+      | if .malformed > 0
+        then error("malformed terminal provider event")
+        elif (.sessions | length) > 64
+        then error("too many provider sessions")
+        else .
+        end
+    ' "$logfile" 2>/dev/null) || return 1
+    terminal=$(jq -r '.terminal // empty' <<< "$summary")
+    selected=$(jq -c '.selected // empty' <<< "$summary")
+    stderr_capture=$(head -c 1048576 "${logfile}.err" 2>/dev/null || true)
+    stderr_identifiers=$(jq -cn \
+        --arg capture "$stderr_capture" \
+        --argjson secrets "$secrets" '
+      def token_shaped:
+        test("(?i)^(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})$");
+      [
+        $capture
+        | scan("(?i)(x-request-id|request[ _-]?id|trace[ _-]?id|cf-ray)[[:space:]]*[:=][[:space:]]*([^,;[:space:]]+)")
+        | .[0] as $key
+        | .[1] as $value
+        | select($value | length > 0 and length <= 200)
+        | select($value | test("[[:cntrl:]]") | not)
+        | ({key: $key, path: "$stderr", source: "stderr"}
+           + if (($secrets | index($value)) != null or ($value | token_shaped))
+             then {omitted: "credential_like"}
+             else {value: $value}
+             end)
+      ]
+    ') || return 1
 
     if [ -n "$selected" ]; then
-        source=$(jq -r '.value.type' <<< "$selected")
-        message=$(jq -r '
-            .value
-            | if (.error | type) == "object"
-                 and (.error.message | type) == "string"
-              then .error.message
-              elif (.error | type) == "string"
-              then .error
-              elif (.message | type) == "string"
-              then .message
-              else "provider error"
+        source=$(jq -r '.source' <<< "$selected")
+        message=$(jq -er '
+            (.event.error.message // .event.message // null) as $message
+            | if ($message | type) != "string"
+              then "provider error"
+              elif ($message | length) == 0
+                   or ($message | test("[[:cntrl:]]"))
+              then error("unsafe provider message")
+              else $message
               end
-        ' <<< "$selected")
+        ' <<< "$selected") || return 0
         masked=$(_provider_mask_text "$message" "$auth_json")
-        identifiers=$(_provider_identifier_entries \
-            "$(jq -c '.value' <<< "$selected")" "$source" "$auth_json")
-        sessions=$(jq -c --argjson terminal "$(jq '.key' <<< "$selected")" '
-            reduce ([to_entries[]
-                     | select(.key < $terminal
-                              and .value.type == "thread.started")
-                     | .value.thread_id
-                     | select(type == "string"
-                              and length > 0 and length <= 200
-                              and (test("[[:cntrl:]]") | not))] | .[]) as $id
-                ([]; if index($id) == null then . + [$id] else . end)
-        ' <<< "$events")
+        identifiers=$(jq -c --argjson stderr "$stderr_identifiers" '
+            reduce (.identifiers + $stderr)[] as $identifier
+              ([]; if index($identifier) == null
+                   then . + [$identifier] else . end)
+            | if length > 128 then error("too many provider identifiers") else . end
+            ' <<< "$selected") || return 1
+        sessions=$(jq -c '.sessions' <<< "$selected")
 
         evidence=$(jq -cn \
             --arg schema "swarm-core.provider-failure/v1" \
             --arg source "$source" \
             --arg message "$masked" \
-            --argjson event "$(jq -c '.value' <<< "$selected")" \
+            --argjson event "$(jq -c '.event' <<< "$selected")" \
             --argjson sessions "$sessions" \
             --argjson identifiers "$identifiers" '
           {
@@ -375,40 +452,27 @@ agent_failure_evidence() {
 
     # Successful calls and generic process exits do not become provider
     # evidence, regardless of incidental warnings in stderr.
-    if [ "$exit_code" -eq 0 ] || jq -e \
-            'any(.[]; .type == "turn.completed")' \
-            <<< "$events" >/dev/null 2>&1; then
+    if [ "$exit_code" -eq 0 ] || [ "$terminal" = "turn.completed" ]; then
         return 0
     fi
 
-    local stderr_capture stderr_line stderr_identifiers secrets
-    stderr_capture=$(head -c 1048576 "${logfile}.err" 2>/dev/null || true)
     stderr_line=$(grep -i \
-        'error\|fatal\|unauthorized\|rate.limit\|too many requests\|quota\|service unavailable\|gateway' \
+        'unauthorized\|forbidden\|rate.limit\|too many requests\|quota\|service unavailable\|upstream unavailable\|bad gateway\|gateway timeout\|x-request-id\|request[ _-]*id\|trace[ _-]*id\|cf-ray\|http[ /:]*[45][0-9][0-9]\|status[ :]*[45][0-9][0-9]' \
         <<< "$stderr_capture" | head -1 || true)
     [ -n "$stderr_line" ] || return 0
 
-    masked=$(_provider_mask_text "$stderr_line" "$auth_json")
-    secrets=$(_provider_secret_values "$auth_json")
-    stderr_identifiers=$(jq -cn \
-        --arg capture "$stderr_capture" \
-        --argjson secrets "$secrets" '
-      def token_shaped:
-        test("(?i)^(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})$");
-      [
-        $capture
-        | scan("(?i)(x-request-id|request[ _-]?id|trace[ _-]?id|cf-ray)[[:space:]]*[:=][[:space:]]*([^,;[:space:]]+)")
-        | .[0] as $key
-        | .[1] as $value
-        | select($value | length > 0 and length <= 200)
-        | select($value | test("[[:cntrl:]]") | not)
-        | ({key: $key, path: "$stderr", source: "stderr"}
-           + if (($secrets | index($value)) != null or ($value | token_shaped))
-             then {omitted: "credential_like"}
-             else {value: $value}
-             end)
-      ]
-    ')
+    if grep -qi 'unauthorized\|forbidden' <<< "$stderr_line"; then
+        stderr_message="provider authentication failed"
+    elif grep -qi \
+            'rate.limit\|too many requests\|quota\|http[ /:]*429\|status[ :]*429' \
+            <<< "$stderr_line"; then
+        stderr_message="provider rate limited the request"
+    elif grep -qi \
+            'service unavailable\|upstream unavailable\|bad gateway\|gateway timeout\|http[ /:]*5[0-9][0-9]\|status[ :]*5[0-9][0-9]' \
+            <<< "$stderr_line"; then
+        stderr_message="provider service unavailable"
+    fi
+    masked="$stderr_message"
     evidence=$(jq -cn \
         --arg message "$masked" \
         --argjson identifiers "$stderr_identifiers" '

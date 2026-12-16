@@ -566,6 +566,28 @@ harness_set_provider_evidence_state() {
     fi
 }
 
+# Atomically discard provider failures superseded by an invocation that did not
+# end in a recognized provider failure. The pending marker remains visible
+# until the empty stream is durable.
+harness_clear_provider_failures() {
+    local output_dir="agent_logs"
+    local output_file="${output_dir}/provider_failures_${AGENT_ID}.jsonl"
+    local tmp
+
+    [ -e "$output_file" ] || return 0
+    mkdir -p "$output_dir" || return 1
+    tmp=$(mktemp "${output_dir}/.provider-failures-${AGENT_ID}.XXXXXX") \
+        || return 1
+    if ! chmod 600 "$tmp" \
+            || { ! sync -f "$tmp" 2>/dev/null && ! sync; } \
+            || ! mv -f "$tmp" "$output_file" \
+            || { ! sync -f "$output_dir" 2>/dev/null && ! sync; }; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+
 # Persist one bounded provider terminal-failure record, enriched only with
 # harness-owned session metadata.  Drivers return no record when the CLI exit
 # was generic or successful, so those exits do not create evidence rows.
@@ -575,13 +597,15 @@ harness_append_provider_failure() {
 
     harness_set_provider_evidence_state pending || return 1
     if ! type -t agent_failure_evidence >/dev/null 2>&1; then
-        harness_set_provider_evidence_state clean
+        harness_clear_provider_failures \
+            && harness_set_provider_evidence_state clean
         return
     fi
     evidence=$(agent_failure_evidence "$logfile" "$exit_code" 2>/dev/null) \
         || return 1
     if [ -z "$evidence" ]; then
-        harness_set_provider_evidence_state clean
+        harness_clear_provider_failures \
+            && harness_set_provider_evidence_state clean
         return
     fi
 

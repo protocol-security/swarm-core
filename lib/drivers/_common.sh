@@ -316,6 +316,7 @@ _provider_identifier_entries() {
              else {value: $value}
              end)
       ]
+      | if length <= 128 then . else error("too many provider identifiers") end
     '
 }
 
@@ -422,6 +423,7 @@ _provider_project_evidence() {
                else {key, path, source, omitted: "credential_like"}
                end]
         }
+      | select(.identifiers | length <= 128)
     ' <<< "$evidence_json"
 }
 

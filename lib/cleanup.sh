@@ -230,6 +230,58 @@ cleanup_check_evidence() {
         return 1
     fi
 }
+# Preserve the normalized provider-failure rows before cleanup removes the
+# only workspace volumes that can contain them. The metadata is published
+# last by libexec/evidence, so a resumed cleanup accepts only a complete,
+# engagement-scoped archive.
+cleanup_provider_evidence_valid() {
+    local archive="$RUNTIME_DIR/provider-evidence.jsonl"
+    local meta="$RUNTIME_DIR/provider-evidence.json"
+    local state engagement token want got
+    [ ! -L "$archive" ] && [ -f "$archive" ] && [ -r "$archive" ] \
+        && [ ! -L "$meta" ] && [ -f "$meta" ] && [ -r "$meta" ] \
+        || return 1
+    state=$(swarm_state_read "$STATE_FILE") || return 1
+    engagement=$(printf '%s' "$state" | jq -er '.engagement_id | strings | select(length > 0)') \
+        || return 1
+    token=$(printf '%s' "$state" | jq -er '.engagement_token | strings | select(length > 0)') \
+        || return 1
+    want=$(jq -er --arg engagement "$engagement" --arg token "$token" '
+        select(.schema == "swarm-core.provider-evidence-archive/v1"
+               and .engagement == $engagement and .token == $token)
+        | .sha256 | strings | select(test("^[0-9a-f]{64}$"))
+        ' "$meta" 2>/dev/null) || return 1
+    got=$(swarm_sha256 < "$archive") || return 1
+    [ "$got" = "$want" ]
+}
+
+cleanup_preserve_provider_evidence() {
+    local checkpoint state
+    state=$(swarm_state_read "$STATE_FILE") || return 1
+    # Earlier states predate the explicit workload inventory and remain
+    # cleanable through their historical lifecycle contract.
+    if ! printf '%s' "$state" | jq -e '
+            .provider_evidence.schema
+            == "swarm-core.provider-evidence-inventory/v1"
+            ' >/dev/null 2>&1; then
+        return 0
+    fi
+    checkpoint=$(cleanup_checkpoint) || return 1
+    if [ "$checkpoint" != null ] && cleanup_provider_evidence_valid; then
+        return 0
+    fi
+    if ! "$SWARM_DIR/libexec/evidence" >/dev/null; then
+        echo "ERROR: cannot preserve provider-failure evidence; cleanup" \
+             "leaves the workspace volumes in place." >&2
+        return 1
+    fi
+    if ! cleanup_provider_evidence_valid; then
+        echo "ERROR: provider-failure evidence was not archived completely;" \
+             "cleanup leaves the workspace volumes in place." >&2
+        return 1
+    fi
+}
+
 
 # The target snapshot, RUNTIME_DIR/target.git, is a copy of the audit
 # target that start made; nothing of the engagement's work is in it.
@@ -868,6 +920,7 @@ HELP
     # still there: a refusal here (work outside Git's history, storage)
     # leaves every container, its logs and its volume as they were.
     cleanup_none_running || return 1
+    cleanup_preserve_provider_evidence || return 1
     mkdir "$RETIRE_SCRATCH/first" || return 1
     cleanup_examine "$RETIRE_SCRATCH/first" || return 1
 

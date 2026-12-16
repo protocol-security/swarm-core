@@ -183,7 +183,7 @@ swarm_image_id_valid() {
 # one immutable local image; there is no tag fallback or rebuild on failure.
 build_image() {
     local swarm_agents cc_version codex_version pi_version
-    local requested actual embedded
+    local requested actual embedded required remaining
     swarm_agents=$(compute_swarm_agents "$CONFIG_FILE")
 
     requested="${SWARM_IMAGE_ID:-}"
@@ -209,11 +209,22 @@ build_image() {
             echo "ERROR: cannot read the driver set of ${requested}." >&2
             return 1
         fi
-        if [ "$embedded" != "$swarm_agents" ]; then
-            echo "ERROR: exact image ${requested} has driver set" \
-                 "'${embedded}', expected '${swarm_agents}'." >&2
-            return 1
-        fi
+        remaining="$swarm_agents"
+        while [ -n "$remaining" ]; do
+            required="${remaining%%,*}"
+            case ",${embedded}," in
+                *",${required},"*) ;;
+                *)
+                    echo "ERROR: exact image ${requested} has driver set" \
+                         "'${embedded}', missing required '${required}'." >&2
+                    return 1 ;;
+            esac
+            if [ "$remaining" = "$required" ]; then
+                remaining=""
+            else
+                remaining="${remaining#*,}"
+            fi
+        done
         IMAGE_REF="$requested"
         return 0
     fi
@@ -384,8 +395,8 @@ write_state_file() {
 }
 
 create_bare_repo() {
-    local label="${1:-bare repo}" base daemon new="${BARE_REPO}.new"
-    local format=""
+    local label="${1:-bare repo}" expected_agents="${2:-}"
+    local base daemon new="${BARE_REPO}.new" format=""
     echo "--- Creating ${label} ---"
     # The engagement starts from the commit the checkout has now.
     base=$(git -C "$REPO_ROOT" rev-parse --verify --quiet 'HEAD^{commit}') \
@@ -420,7 +431,8 @@ create_bare_repo() {
     # from here on leaves an incomplete engagement (target.git or the
     # bare repo missing, at most upstream.git.new and target scratch),
     # which cleanup preserves and removes.
-    begin_engagement "$base" "$daemon" "$format" || {
+    SWARM_EVIDENCE_EXPECTED_NUMBERED="$expected_agents" \
+        begin_engagement "$base" "$daemon" "$format" || {
         echo "ERROR: cannot record the engagement in ${STATE_FILE}." >&2
         exit 1
     }
@@ -487,6 +499,7 @@ prepare_bare_repo() {
 # without, it records none.  Returns 1 if either fails.
 begin_engagement() {
     local base="$1" daemon="$2" format="${3:-}" id token target image_id=""
+    local expected_numbered="${SWARM_EVIDENCE_EXPECTED_NUMBERED:-0}"
     if type -t swarm_image_id_valid >/dev/null 2>&1 \
             && swarm_image_id_valid "${IMAGE_REF:-}"; then
         image_id="$IMAGE_REF"
@@ -509,12 +522,17 @@ begin_engagement() {
         "${target} | .engagement_id = \$id | .engagement_started_at = \$at
          | .base_commit = \$base | .docker_daemon = \$daemon
          | .engagement_token = \$token
+         | .provider_evidence = {
+             schema: \"swarm-core.provider-evidence-inventory/v1\",
+             expected_agents: [range(1; \$expected_numbered + 1) | tostring]
+           }
          | if (\$image_id | length) == 0 then del(.image_id)
            else .image_id = \$image_id end
          | del(.harvested, .harvest_pending)" \
         --arg id "$id" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --arg base "$base" --arg daemon "$daemon" --arg token "$token" \
         --arg image_id "$image_id" \
+        --argjson expected_numbered "$expected_numbered" \
         --arg repo "${TARGET_REPO:-}" \
         --arg repo_physical "${SWARM_TARGET_REPO_PHYSICAL:-}" \
         --arg rev "${TARGET_REV:-}" --arg commit "${SWARM_TARGET_COMMIT:-}" \
@@ -1253,7 +1271,7 @@ cmd_start() {
     require_clean_runtime
     mirror_preflight
     build_image
-    create_bare_repo "bare repo"
+    create_bare_repo "bare repo" "$NUM_AGENTS"
 
     # Mirror each submodule so containers can init without network.
     mirror_submodules
@@ -1720,7 +1738,7 @@ cmd_wait() {
 
 cmd_post_process() {
     local pp_prompt pp_model pp_base_url pp_api_key pp_effort pp_auth
-    local pp_auth_token pp_tag pp_driver pp_max_idle pp_setup
+    local pp_auth_token pp_tag pp_driver pp_max_idle pp_setup pp_image_id
     local pp_access_program
     pp_prompt=$(jq -r '.post_process.prompt // empty' "$CONFIG_FILE")
     pp_max_idle=$(jq -r '.post_process.max_idle // .max_idle // 3' "$CONFIG_FILE")
@@ -1824,6 +1842,20 @@ cmd_post_process() {
                      "first: swarm retire --post-process." >&2
                 exit 1 ;;
         esac
+        if jq -e 'has("image_id")' "$STATE_FILE" >/dev/null 2>&1; then
+            pp_image_id=$(jq -er '
+                .image_id
+                | select(type == "string"
+                         and test("^sha256:[0-9a-f]{64}$"))' \
+                "$STATE_FILE" 2>/dev/null) || {
+                echo "ERROR: the engagement records an invalid immutable image id." >&2
+                exit 1
+            }
+            SWARM_IMAGE_ID="$pp_image_id"
+            export SWARM_IMAGE_ID
+        else
+            unset SWARM_IMAGE_ID
+        fi
         build_image
     fi
 

@@ -54,7 +54,12 @@ fi
 : > "$LOG"
 
 probe_rc=0
-agent_probe "$MODEL" "$LOG" > "$STDOUT" 2> "$STDERR" || probe_rc=$?
+(
+    # Leave one filesystem block above the accepted size so an attempted
+    # overflow remains observable to probe_capture_bounded after SIGXFSZ.
+    ulimit -f "$((PROBE_CAPTURE_LIMIT / 1024 + 1))" || exit 1
+    agent_probe "$MODEL" "$LOG"
+) > "$STDOUT" 2> "$STDERR" || probe_rc=$?
 [ -f "$LOG" ] || {
     echo "ERROR: probe driver produced no output log." >&2
     exit 1

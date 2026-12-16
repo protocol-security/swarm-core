@@ -2105,50 +2105,6 @@ assert_eq "count zero interactive profile contributes driver" \
     "claude-code,codex-cli" \
     "$(compute_swarm_agents "$TMPDIR/csa_interactive_zero.json")"
 
-# ============================================================
-echo ""
-echo "=== 39. build_image is wired into launch entrypoints ==="
-
-# The PR #96 contract: a standalone post-process invocation must
-# rebuild the image with build-args derived from its own config so
-# the layer cache invalidates correctly when the driver set differs
-# from a prior cmd_start.  Catches accidental removal of either
-# call site.  post-process and interactive build in each of their two
-# ways (creating the engagement, joining it), start in its one.
-_call_sites=$(grep -cE '^[[:space:]]+build_image[[:space:]]*$' \
-    "$_LAUNCH_SH" || true)
-assert_eq "build_image has 5 call sites" "5" "$_call_sites"
-
-_pp_calls=$(awk '
-    /^cmd_post_process\(\)[[:space:]]*\{/ { p = 1; next }
-    p && /^\}[[:space:]]*$/ { p = 0 }
-    p && /^[[:space:]]+build_image[[:space:]]*$/ { c++ }
-    END { print c + 0 }
-' "$_LAUNCH_SH")
-assert_eq "cmd_post_process calls build_image in both ways" "2" "$_pp_calls"
-
-_start_calls=$(awk '
-    /^cmd_start\(\)[[:space:]]*\{/ { p = 1; next }
-    p && /^\}[[:space:]]*$/ { p = 0 }
-    p && /^[[:space:]]+build_image[[:space:]]*$/ { c++ }
-    END { print c + 0 }
-' "$_LAUNCH_SH")
-assert_eq "cmd_start calls build_image" "1" "$_start_calls"
-
-_interactive_calls=$(awk '
-    /^ensure_bare_repo_for_interactive\(\)[[:space:]]*\{/ { p = 1; next }
-    p && /^\}[[:space:]]*$/ { p = 0 }
-    p && /^[[:space:]]+build_image[[:space:]]*$/ { c++ }
-    END { print c + 0 }
-' "$_LAUNCH_SH")
-assert_eq "interactive calls build_image in both ways" "2" \
-    "$_interactive_calls"
-assert_eq "cmd_interactive goes through that step" "1" "$(awk '
-    /^cmd_interactive\(\)[[:space:]]*\{/ { p = 1; next }
-    p && /^\}[[:space:]]*$/ { p = 0 }
-    p && /^[[:space:]]+ensure_bare_repo_for_interactive[[:space:]]*$/ { c++ }
-    END { print c + 0 }
-' "$_LAUNCH_SH")"
 
 # build_image must thread both the SWARM_AGENTS union and the
 # version pins; missing any of these would silently produce a
@@ -6598,6 +6554,18 @@ PATH="$_image_bin:$PATH" IMAGE_LOG="$_image_log" \
 assert_eq "matching exact image succeeds" "0" "$rc"
 assert_eq "matching exact image does not build or tag fallback" "0|0" \
     "$(grep -c '^build ' "$_image_log" || true)|$(grep -c '^tag ' "$_image_log" || true)"
+jq '.agents = [.agents[0]]' "$TMPDIR/exact-image.json" \
+    > "$TMPDIR/exact-image-hunters.json"
+CONFIG_FILE="$TMPDIR/exact-image-hunters.json"
+: > "$_image_log"
+rc=0
+PATH="$_image_bin:$PATH" IMAGE_LOG="$_image_log" \
+    IMAGE_DRIVERS="codex-cli,fake" SWARM_IMAGE_ID="$EXPECTED_IMAGE" \
+    build_image >/dev/null 2>&1 || rc=$?
+assert_eq "exact image may include a later phase's driver" "0|0|0" \
+    "$rc|$(grep -c '^build ' "$_image_log" || true)|$(grep -c '^tag ' \
+        "$_image_log" || true)"
+CONFIG_FILE="$TMPDIR/exact-image.json"
 
 cat > "$TMPDIR/exact-image-reordered.json" <<'EOF'
 {

@@ -109,18 +109,25 @@ selected() {
                 want=${filter#id=}
                 [[ $(jq -r '.Id // ""' <<< "$object") == "$want"* ]] \
                     || return 1 ;;
+            volume=*)
+                want=${filter#volume=}
+                jq -e --arg v "$want" '
+                    any(.Mounts[]?;
+                        .Type == "volume" and .Name == $v)
+                    ' <<< "$object" >/dev/null || return 1 ;;
         esac
     done
 }
 case "$sub" in
     ps)
         quiet=false
+        all=false
         format=""
         filters=()
         while [ $# -gt 0 ]; do
             case "$1" in
-                -a|--no-trunc) ;;
-                -q|-aq) quiet=true ;;
+                -a|--no-trunc) all=true ;;
+                -q|-aq) quiet=true; [ "$1" != -aq ] || all=true ;;
                 --format|-f) format="$2"; shift ;;
                 --filter) filters+=("$2"); shift ;;
             esac
@@ -128,6 +135,10 @@ case "$sub" in
         done
         while IFS= read -r object; do
             [ -n "$object" ] || continue
+            if ! $all && [ "$(jq -r '.State.Running // false' \
+                    <<< "$object")" != true ]; then
+                continue
+            fi
             selected "$object" "${filters[@]}" || continue
             if $quiet || [ "$format" = '{{.ID}}' ]; then
                 jq -r .Id <<< "$object"
@@ -256,24 +267,34 @@ root, filename, swap_source, pending_after_state_read = sys.argv[1:]
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 try:
     workspace = os.open(root, flags)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError:
+    raise SystemExit(41)
+try:
     logs = os.open("agent_logs", flags, dir_fd=workspace)
-    state_name = filename.removesuffix(".jsonl") + ".state"
-    try:
-        state = os.open(
-            state_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-            dir_fd=logs)
-    except FileNotFoundError:
-        state = None
+except FileNotFoundError:
+    raise SystemExit(46)
+except OSError:
+    raise SystemExit(41)
+state_name = filename.removesuffix(".jsonl") + ".state"
+try:
+    state = os.open(
+        state_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        dir_fd=logs)
+except FileNotFoundError:
+    state = None
+if state is not None:
+    with os.fdopen(state, "rb", closefd=True) as status:
+        if status.read(7) != b"clean\n":
+            raise SystemExit(45)
+if os.path.exists(pending_after_state_read):
+    state_path = os.path.join(root, "agent_logs", state_name)
+    with open(state_path, "wb") as pending:
+        pending.write(b"pending\n")
     if state is not None:
-        with os.fdopen(state, "rb", closefd=True) as status:
-            if status.read(7) != b"clean\n":
-                raise SystemExit(45)
-    if os.path.exists(pending_after_state_read):
-        state_path = os.path.join(root, "agent_logs", state_name)
-        with open(state_path, "wb") as pending:
-            pending.write(b"pending\n")
-        if state is not None:
-            raise SystemExit(44)
+        raise SystemExit(44)
+try:
     evidence = os.open(
         filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=logs
     )
@@ -281,6 +302,9 @@ except FileNotFoundError:
     raise SystemExit(0)
 except OSError:
     raise SystemExit(41)
+
+if state is None:
+    raise SystemExit(45)
 
 with os.fdopen(evidence, "rb", closefd=True) as source:
     info = os.fstat(source.fileno())
@@ -303,12 +327,23 @@ PY
 esac
 EOF
 chmod +x "$FBIN/docker"
+cat > "$FBIN/sync" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$FD/sync.log"
+if [ "${SYNC_FILE_UNSUPPORTED:-0}" = 1 ] && [ "${1:-}" = -f ]; then
+    exit 1
+fi
+[ "${SYNC_FAIL:-0}" = 0 ] || exit 1
+exec /usr/bin/sync "$@"
+EOF
+chmod +x "$FBIN/sync"
 
 fixture_reset() {
     chmod -R u+rwx "$FD" 2>/dev/null || true
     rm -rf "$FD"
     mkdir -p "$FD/container-fs" "$FD/volume-fs"
     : > "$FD/log"
+    : > "$FD/sync.log"
     : > "$FD/containers.jsonl"
     : > "$FD/volumes.jsonl"
     jq -cn --arg p "$PROJECT" --arg c "$CHECKOUT" \
@@ -366,6 +401,10 @@ add_volume() {
             "swarm-core.context":"full","swarm-core.nonce":"fixture"}}' \
         >> "$FD/volumes.jsonl"
     mkdir -p "$FD/volume-fs/$name/workspace/agent_logs"
+    agent=${owner#"${PROJECT}-agent-"}
+    [ "$agent" = post ] || [[ "$agent" =~ ^[1-9][0-9]{0,8}$ ]] || return
+    printf '%s\n' clean \
+        > "$FD/volume-fs/$name/workspace/agent_logs/provider_failures_${agent}.state"
 }
 
 row() {
@@ -386,7 +425,31 @@ row() {
 }
 
 export_evidence() {
-    local rc=0
+    local agents container_agents volume_agents rc=0
+    if ! jq -e '
+            .provider_evidence.schema
+            == "swarm-core.provider-evidence-inventory/v1"
+            ' "$RUNTIME/state.json" >/dev/null 2>&1; then
+        container_agents=$(jq -sc '
+            [.[].Config.Labels["swarm-core.agent-number"]
+             | select(type == "string" and test("^[1-9][0-9]{0,8}$"))]
+            ' "$FD/containers.jsonl")
+        volume_agents=$(jq -sc --arg prefix "${PROJECT}-agent-" '
+            [.[].Labels["swarm-core.container"]
+             | select(type == "string" and startswith($prefix))
+             | ltrimstr($prefix)
+             | select(test("^[1-9][0-9]{0,8}$"))]
+            ' "$FD/volumes.jsonl")
+        agents=$(jq -cn --argjson containers "$container_agents" \
+            --argjson volumes "$volume_agents" \
+            '$containers + $volumes | unique | sort_by(tonumber)')
+        jq --argjson agents "$agents" '
+            .provider_evidence = {
+              schema: "swarm-core.provider-evidence-inventory/v1",
+              expected_agents: $agents
+            }' "$RUNTIME/state.json" > "$RUNTIME/state.new"
+        mv "$RUNTIME/state.new" "$RUNTIME/state.json"
+    fi
     (cd "$CHECKOUT" && PATH="$FBIN:$PATH" FD="$FD" \
         SWARM_PROJECT="$PROJECT" SWARM_RUNTIME_DIR="$RUNTIME" \
         "$BASH" "$CONTROL" --interface "$IFACE" export-evidence \
@@ -440,9 +503,14 @@ and (.retry_hint == null or
 
 echo "=== Evidence export fixtures ==="
 fixture_reset
-id2=$(add_container "${PROJECT}-agent-2" running "$TOKEN" 2)
-id1=$(add_container "${PROJECT}-agent-1" running "$TOKEN" 1)
-post_id=$(add_container "${PROJECT}-agent-post" running "$TOKEN" post \
+id=$(add_container "${PROJECT}-agent-1" running "$TOKEN" 1)
+rc=$(export_evidence)
+no_output_failure "running workload evidence source" "$rc"
+
+fixture_reset
+id2=$(add_container "${PROJECT}-agent-2" exited "$TOKEN" 2)
+id1=$(add_container "${PROJECT}-agent-1" exited "$TOKEN" 1)
+post_id=$(add_container "${PROJECT}-agent-post" exited "$TOKEN" post \
     post-process)
 row 1 2 0 "agent-one-session-two" \
     > "$FD/container-fs/$id1/workspace/agent_logs/provider_failures_1.jsonl"
@@ -470,9 +538,57 @@ check "rows are sorted by agent, session, retry" \
 check "every row has the exact bounded schema" \
     "$(jq -sc "all(.[]; ${ROW_SCHEMA})" "$WORK/out" 2>/dev/null \
         || echo false)" true
+check "successful export is preserved before cleanup" \
+    "$(cmp -s "$WORK/out" "$RUNTIME/provider-evidence.jsonl" \
+        && echo same || echo different)" same
+check "preserved export metadata identifies the engagement and bytes" \
+    "$(jq -r --arg e "$ENGAGEMENT" --arg t "$TOKEN" '
+          [.schema, .engagement == $e, .token == $t,
+           (.sha256 | test("^[0-9a-f]{64}$"))] | @tsv
+        ' "$RUNTIME/provider-evidence.json" 2>/dev/null)" \
+    $'swarm-core.provider-evidence-archive/v1\ttrue\ttrue\ttrue'
 check "raw agent prompt is never exported" \
     "$(grep -qF 'TOP SECRET PROMPT' "$WORK/out" && echo present \
         || echo absent)" absent
+fixture_reset
+rm -f "$RUNTIME/provider-evidence.jsonl" "$RUNTIME/provider-evidence.json"
+id=$(add_container "${PROJECT}-agent-1" exited "$TOKEN" 1)
+row 1 1 0 "portable-sync" \
+    > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
+export SYNC_FILE_UNSUPPORTED=1
+rc=$(export_evidence)
+unset SYNC_FILE_UNSUPPORTED
+check "portable global sync fallback exports evidence" "$rc" 0
+check "portable sync fallback publishes the archive" \
+    "$([ -f "$RUNTIME/provider-evidence.jsonl" ] \
+        && [ -f "$RUNTIME/provider-evidence.json" ] && echo present \
+        || echo absent)" present
+
+
+fixture_reset
+rm -f "$RUNTIME/provider-evidence.jsonl" "$RUNTIME/provider-evidence.json"
+id=$(add_container "${PROJECT}-agent-1" exited "$TOKEN" 1)
+row 1 1 0 "sync-failure" \
+    > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
+export SYNC_FAIL=1
+rc=$(export_evidence)
+unset SYNC_FAIL
+no_output_failure "evidence durability failure" "$rc"
+check "durability failure publishes no archive" \
+    "$([ ! -e "$RUNTIME/provider-evidence.jsonl" ] \
+        && [ ! -e "$RUNTIME/provider-evidence.json" ] && echo absent \
+        || echo present)" absent
+
+fixture_reset
+jq '.num_agents = 2
+        | .provider_evidence = {
+            schema: "swarm-core.provider-evidence-inventory/v1",
+            expected_agents: ["1", "2"]
+          }' "$RUNTIME/state.json" > "$RUNTIME/state.new"
+mv "$RUNTIME/state.new" "$RUNTIME/state.json"
+add_container "${PROJECT}-agent-1" exited "$TOKEN" 1 >/dev/null
+rc=$(export_evidence)
+no_output_failure "missing expected workload source" "$rc"
 
 fixture_reset
 id=$(add_container "${PROJECT}-agent-3" exited "$TOKEN" 3)
@@ -516,10 +632,19 @@ check "volume helper uses recorded immutable image" \
     "$(grep '^run ' "$FD/log" \
         | grep -q " ${IMAGE_ID} provider_failures_7.jsonl$" \
         && echo yes || echo no)" yes
+
+fixture_reset
+volume="${PROJECT}-agent-8-ws-deadbeef"
+owner="${PROJECT}-agent-8"
+add_volume "$volume" "$owner"
+rm -rf "$FD/volume-fs/$volume/workspace/agent_logs"
+rc=$(export_evidence)
+check "incomplete launch volume without initialized logs exports" "$rc" 0
+check "incomplete launch volume emits no rows" "$(cat "$WORK/out")" ""
 fixture_reset
 jq 'del(.image_id)' "$RUNTIME/state.json" > "$RUNTIME/state.new"
 mv "$RUNTIME/state.new" "$RUNTIME/state.json"
-id=$(add_container "${PROJECT}-agent-4" running "$TOKEN" 4)
+id=$(add_container "${PROJECT}-agent-4" exited "$TOKEN" 4)
 row 4 1 0 "legacy-image-tag" \
     > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_4.jsonl"
 rc=$(export_evidence)
@@ -533,7 +658,7 @@ fixture_reset
 jq '.image_id = "not-an-image-id"' "$RUNTIME/state.json" \
     > "$RUNTIME/state.new"
 mv "$RUNTIME/state.new" "$RUNTIME/state.json"
-add_container "${PROJECT}-agent-1" running "$TOKEN" 1 >/dev/null
+add_container "${PROJECT}-agent-1" exited "$TOKEN" 1 >/dev/null
 rc=$(export_evidence)
 no_output_failure "malformed recorded immutable image" "$rc"
 check "malformed recorded image starts no helper" \
@@ -544,7 +669,7 @@ missing_image="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 jq --arg image_id "$missing_image" '.image_id = $image_id' \
     "$RUNTIME/state.json" > "$RUNTIME/state.new"
 mv "$RUNTIME/state.new" "$RUNTIME/state.json"
-add_container "${PROJECT}-agent-1" running "$TOKEN" 1 >/dev/null
+add_container "${PROJECT}-agent-1" exited "$TOKEN" 1 >/dev/null
 rc=$(export_evidence)
 no_output_failure "unavailable recorded immutable image" "$rc"
 check "unavailable recorded image starts no helper" \
@@ -564,7 +689,7 @@ check "post-process volume-only row" \
 
 
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
 message=$'first line\nsecond\tline'
 row 1 1 0 "$message" \
     > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
@@ -574,14 +699,14 @@ check "control-bearing provider message is rejected" \
         && echo rejected || echo accepted)" rejected
 
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
 row 1 1 0 "" \
     > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
 rc=$(export_evidence)
 no_output_failure "empty provider message" "$rc"
 
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
 message=$(jq -nr '"é" * 8192')
 row 1 1 0 "$message" \
     > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
@@ -592,7 +717,7 @@ check "multibyte bound is measured in bytes" \
     16384
 
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
 message=$(jq -nr '"é" * 8193')
 row 1 1 0 "$message" \
     > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
@@ -600,7 +725,7 @@ rc=$(export_evidence)
 no_output_failure "message over 16384 UTF-8 bytes" "$rc"
 
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
 printf '%s\n' 'PRIVATE RAW PROMPT' \
     > "$FD/container-fs/$id/workspace/agent_logs/agent_1.log"
 rc=$(export_evidence)
@@ -608,14 +733,22 @@ check "empty valid export exits zero" "$rc" 0
 check "empty valid export emits zero rows" "$(cat "$WORK/out")" ""
 
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
+row 1 1 0 "markerless-must-not-export" \
+    > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
+rm "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.state"
+rc=$(export_evidence)
+no_output_failure "markerless provider evidence persistence" "$rc"
+
+fixture_reset
+id=$(add_container "${PROJECT}-agent-1" exited)
 printf '%s\n' pending \
     > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.state"
 rc=$(export_evidence)
 no_output_failure "pending provider evidence persistence" "$rc"
 
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
 printf '%s\n' clean \
     > "$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.state"
 : > "$FD/pending-after-state-read"
@@ -623,21 +756,21 @@ rc=$(export_evidence)
 no_output_failure "state becoming pending while evidence is absent" "$rc"
 
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
 file="$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
 row 1 1 0 "must-not-leak-before-malformed" > "$file"
 printf '%s\n' '{"schema":"swarm-core.provider-failure/v1","broken":' >> "$file"
 rc=$(export_evidence)
 no_output_failure "malformed row" "$rc"
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
 file="$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
 row 2 1 0 "wrong-agent-owner" > "$file"
 rc=$(export_evidence)
 no_output_failure "row agent does not own its evidence file" "$rc"
 
 fixture_reset
-id=$(add_container "${PROJECT}-agent-1" running)
+id=$(add_container "${PROJECT}-agent-1" exited)
 file="$FD/container-fs/$id/workspace/agent_logs/provider_failures_1.jsonl"
 row 1 1 0 "overlong identifier source" \
     | jq -c '.identifiers[0].source = ("s" * 51)' > "$file"
@@ -647,7 +780,7 @@ no_output_failure "identifier source over 50 characters" "$rc"
 
 fixture_reset
 foreign_token="ffffffffffffffffffffffffffffffff"
-foreign_id=$(add_container "${PROJECT}-agent-1" running "$foreign_token" 1)
+foreign_id=$(add_container "${PROJECT}-agent-1" exited "$foreign_token" 1)
 foreign_volume="${PROJECT}-agent-1-ws-foreign"
 add_volume "$foreign_volume" "${PROJECT}-agent-1" "$foreign_token"
 foreign_container_file="$FD/container-fs/$foreign_id/workspace/agent_logs"
@@ -668,7 +801,7 @@ check "mismatched volume source is not read" \
         && echo read || echo unread)" unread
 
 fixture_reset
-add_container "${PROJECT}-agent-1" running "$TOKEN" 1 >/dev/null
+add_container "${PROJECT}-agent-1" exited "$TOKEN" 1 >/dev/null
 add_container "${PROJECT}-agent-copy" exited "$TOKEN" 1 >/dev/null
 rc=$(export_evidence)
 no_output_failure "duplicate container ownership" "$rc"

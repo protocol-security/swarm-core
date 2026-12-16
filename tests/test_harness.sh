@@ -1593,6 +1593,15 @@ HARNESS_STATE_BODY=$(
 )
 eval "$HARNESS_STATE_BODY"
 
+HARNESS_CLEAR_BODY=$(
+    awk '
+        /^harness_clear_provider_failures\(\) \{/ { copy=1 }
+        copy { print }
+        copy && /^\}/ { exit }
+    ' "$HARNESS_FILE"
+)
+eval "$HARNESS_CLEAR_BODY"
+
 HARNESS_APPEND_BODY=$(
     awk '
         /^harness_append_provider_failure\(\) \{/ { copy=1 }
@@ -1638,9 +1647,14 @@ assert_eq "retry hints project to the persistence enum" \
     "$(jq -sc 'map(.retry_hint)' "$PROVIDER_ROWS" \
         2>/dev/null || echo '[]')"
 
-# A successful retry has no terminal provider failure to append.
-assert_eq "successful retry adds no provider failure row" "3" \
-    "$(wc -l < "$PROVIDER_ROWS" 2>/dev/null || echo 0)"
+# A later generic or successful invocation supersedes earlier provider failures.
+(
+    cd "$TMPDIR"
+    unset SWARM_FAKE_PROVIDER_FAILURE_FILE
+    harness_append_provider_failure successful-retry.log 0 "" 3 || true
+)
+assert_eq "successful retry clears superseded provider failure rows" "0" \
+    "$([ -f "$PROVIDER_ROWS" ] && wc -l < "$PROVIDER_ROWS" || printf '0\n')"
 
 rm -f "$PROVIDER_ROWS"
 (

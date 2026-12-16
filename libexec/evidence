@@ -12,6 +12,9 @@ source "$SWARM_DIR/lib/project.sh" 2>/dev/null || {
 EVIDENCE_MAX_BYTES=1048576
 SCRATCH=""
 CURRENT_HELPER_CIDFILE=""
+ARCHIVE_TMP=""
+META_TMP=""
+LOCKED=false
 
 evidence_fail() {
     local reason="$1" message
@@ -27,8 +30,53 @@ first_line() {
     local line="${1%%$'\n'*}"
     printf '%s' "${line#ERROR: }"
 }
+evidence_sha256() {
+    local digest
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(sha256sum) || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        digest=$(shasum -a 256) || return 1
+    else
+        return 1
+    fi
+    printf '%s\n' "${digest%% *}"
+}
+
+emit_preserved_archive() {
+    local archive="$RUNTIME_DIR/provider-evidence.jsonl"
+    local metadata="$RUNTIME_DIR/provider-evidence.json"
+    local expected actual
+    [ ! -L "$archive" ] && [ -f "$archive" ] && [ -r "$archive" ] \
+        && [ ! -L "$metadata" ] && [ -f "$metadata" ] \
+        && [ -r "$metadata" ] \
+        || evidence_fail archive-unreadable \
+            "cleanup started without a complete provider evidence archive"
+    expected=$(jq -er --arg engagement "$ENGAGEMENT" --arg token "$TOKEN" '
+        select(type == "object"
+               and keys == ["engagement", "schema", "sha256", "token"]
+               and .schema == "swarm-core.provider-evidence-archive/v1"
+               and .engagement == $engagement
+               and .token == $token)
+        | .sha256
+        | strings
+        | select(test("^[0-9a-f]{64}$"))
+        ' "$metadata" 2>/dev/null) \
+        || evidence_fail archive-unreadable \
+            "cleanup provider evidence metadata is invalid"
+    actual=$(evidence_sha256 < "$archive") \
+        || evidence_fail missing-tool "sha256sum or shasum is not installed"
+    [ "$actual" = "$expected" ] \
+        || evidence_fail archive-unreadable \
+            "cleanup provider evidence archive checksum does not match"
+    cat "$archive" \
+        || evidence_fail output-failed "cannot write preserved evidence output"
+}
 
 cleanup() {
+    if $LOCKED; then
+        swarm_unlock >/dev/null 2>&1 || true
+        LOCKED=false
+    fi
     local cid=""
     if [ -n "$CURRENT_HELPER_CIDFILE" ] \
             && [ -f "$CURRENT_HELPER_CIDFILE" ]; then
@@ -42,6 +90,14 @@ cleanup() {
         esac
         CURRENT_HELPER_CIDFILE=""
     fi
+    if [ -n "$ARCHIVE_TMP" ]; then
+        rm -f -- "$ARCHIVE_TMP" >/dev/null 2>&1 || true
+        ARCHIVE_TMP=""
+    fi
+    if [ -n "$META_TMP" ]; then
+        rm -f -- "$META_TMP" >/dev/null 2>&1 || true
+        META_TMP=""
+    fi
     if [ -n "$SCRATCH" ]; then
         rm -rf -- "$SCRATCH" >/dev/null 2>&1 || true
         SCRATCH=""
@@ -53,7 +109,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 [ $# -eq 0 ] || evidence_fail usage "export-evidence takes no arguments"
-for tool in git jq docker mktemp; do
+for tool in git jq docker mktemp flock; do
     command -v "$tool" >/dev/null 2>&1 \
         || evidence_fail missing-tool "${tool} is not installed"
 done
@@ -70,6 +126,11 @@ out=$(swarm_runtime_dir "$PROJECT" 2>&1) \
 RUNTIME_DIR="$out"
 out=$(swarm_runtime_verify "$RUNTIME_DIR" "$REPO_ROOT" "$PROJECT" 2>&1) \
     || evidence_fail runtime-unreadable "$(first_line "$out")"
+if ! swarm_lock "$RUNTIME_DIR" 60 2>/dev/null; then
+    evidence_fail runtime-busy \
+        "another operation is changing the current engagement"
+fi
+LOCKED=true
 STATE_FILE="$RUNTIME_DIR/state.json"
 if [ -L "$STATE_FILE" ] || [ ! -f "$STATE_FILE" ] || [ ! -r "$STATE_FILE" ]; then
     evidence_fail state-unreadable "${STATE_FILE} is not a readable regular file"
@@ -89,6 +150,10 @@ if ! STATE_SCOPE=$(printf '%s' "$STATE" | jq -cer \
 fi
 ENGAGEMENT=${STATE_SCOPE%%$'\t'*}
 TOKEN=${STATE_SCOPE#*$'\t'}
+if printf '%s' "$STATE" | jq -e '.cleanup != null' >/dev/null 2>&1; then
+    emit_preserved_archive
+    exit 0
+fi
 
 swarm_docker_pin \
     || evidence_fail docker-unavailable "cannot select a Docker context"
@@ -160,11 +225,12 @@ while IFS= read -r listed; do
            token:($l["swarm-core.engagement-token"] // ""),
            role:($l["swarm-core.role"] // ""),
            agent:($l["swarm-core.agent-number"] // ""),
+           status:($c.State.Status // ""),
            workspace:(if ($workspace | length) == 1
                       then $workspace[0] else "" end),
            workspace_count:($workspace | length)}
         | select([.id,.name,.project,.checkout,.engagement,.token,.role,
-                  .agent,.workspace] | all(.[]; type == "string"))' \
+                  .agent,.status,.workspace] | all(.[]; type == "string"))' \
         "$SCRATCH/inspect.json" 2>/dev/null) \
         || evidence_fail source-malformed "container ${id} has malformed labels"
     name=$(printf '%s' "$object" | jq -r '.name')
@@ -197,6 +263,11 @@ while IFS= read -r listed; do
                  and .name == $post))' >/dev/null 2>&1; then
         evidence_fail foreign-source "workload container ${name} is not owned by the recorded engagement"
     fi
+    case "$(printf '%s' "$object" | jq -r '.status')" in
+        exited|dead|created) ;;
+        *) evidence_fail source-busy \
+               "workload container ${name} is not stopped" ;;
+    esac
     printf '%s' "$object" | jq -c --arg agent "$identity" \
         '{type:"container",agent:$agent,id,name,workspace}' >> "$CANDIDATES" \
         || evidence_fail internal "cannot stage container ownership"
@@ -267,9 +338,8 @@ while IFS= read -r volume; do
 done < "$VOLUMES"
 
 if [ ! -s "$CANDIDATES" ]; then
-    evidence_fail source-missing "the recorded engagement has no workload evidence source"
-fi
-if ! jq -cse '
+    : > "$SELECTED"
+elif ! jq -cse '
     group_by(.agent)
     | map((map(select(.type == "container"))) as $c
         | (map(select(.type == "volume"))) as $v
@@ -287,6 +357,33 @@ if ! jq -cse '
               else (.agent | tonumber) end)
     | .[]' "$CANDIDATES" > "$SELECTED" 2> "$SCRATCH/jq.err"; then
     evidence_fail source-ambiguous "workload evidence ownership is ambiguous"
+fi
+EXPECTED_AGENTS=$(printf '%s' "$STATE" | jq -cer '
+    .provider_evidence
+    | select(.schema == "swarm-core.provider-evidence-inventory/v1")
+    | .expected_agents
+    | select(type == "array" and length <= 1000000000)
+    | select(all(.[];
+        type == "string" and test("^[1-9][0-9]{0,8}$")))
+    | select(length == (unique | length))
+    | select(. == (sort_by(tonumber)))
+    ' 2>/dev/null) \
+    || evidence_fail state-unreadable \
+        "${STATE_FILE} records no complete provider evidence inventory"
+INCOMPLETE=$(printf '%s' "$STATE" | jq -r 'has("num_agents") | not')
+if [ "$INCOMPLETE" = true ]; then
+    if ! jq -se --argjson expected "$EXPECTED_AGENTS" '
+            [.[] | select(.agent != "post") | .agent] as $selected
+            | all($selected[]; $expected | index(.) != null)
+            ' "$SELECTED" >/dev/null 2>&1; then
+        evidence_fail source-missing \
+            "an incomplete engagement has an unrecorded workload evidence source"
+    fi
+elif ! jq -se --argjson expected "$EXPECTED_AGENTS" '
+        [.[] | select(.agent != "post") | .agent] == $expected
+        ' "$SELECTED" >/dev/null 2>&1; then
+    evidence_fail source-missing \
+        "the recorded engagement is missing a numbered workload evidence source"
 fi
 
 file_size() {
@@ -382,9 +479,12 @@ copy_source() {
         "$IMAGE_REF" "provider_failures_${agent}.jsonl" \
         > "$target" 2> "$SCRATCH/docker.err" || rc=$?
     CURRENT_HELPER_CIDFILE=""
-    [ "$rc" -eq 0 ] \
-        || evidence_fail source-unsafe \
+    if [ "$rc" -eq 46 ] && [ "$INCOMPLETE" = true ]; then
+        : > "$target"
+    elif [ "$rc" -ne 0 ]; then
+        evidence_fail source-unsafe \
             "cannot safely read agent ${agent} workspace volume"
+    fi
     if ! docker volume inspect "$volume" \
             > "$SCRATCH/volume-after.json" 2> "$SCRATCH/docker.err" \
             || ! jq -e --arg p "$PROJECT" --arg c "$REPO_ROOT" \
@@ -411,6 +511,12 @@ while IFS= read -r source; do
     agent=$(printf '%s' "$source" | jq -r '.agent')
     volume=$(printf '%s' "$source" | jq -r '.volume')
     nonce=$(printf '%s' "$source" | jq -r '.nonce')
+    users=$(docker ps -q --filter "volume=${volume}" 2> "$SCRATCH/docker.err") \
+        || evidence_fail docker-unavailable \
+            "cannot check users of agent ${agent} workspace volume"
+    [ -z "$users" ] \
+        || evidence_fail source-busy \
+            "agent ${agent} workspace volume is still in use"
     copy_source "$volume" "$agent" "$nonce"
     if [ "$type" = container ]; then
         id=$(printf '%s' "$source" | jq -r '.id')
@@ -418,6 +524,10 @@ while IFS= read -r source; do
                 > "$SCRATCH/container-after.json" 2> "$SCRATCH/docker.err" \
                 || ! jq -e --arg volume "$volume" '
                   length == 1
+                  and .[0].State.Running == false
+                  and (.[0].State.Status == "created"
+                       or .[0].State.Status == "exited"
+                       or .[0].State.Status == "dead")
                   and ([.[0].Mounts[]?
                         | select(.Type == "volume"
                                  and .Destination == "/workspace")
@@ -429,6 +539,13 @@ while IFS= read -r source; do
     elif [ "$type" != volume ]; then
         evidence_fail internal "unknown staged evidence source"
     fi
+    users=$(docker ps -q --filter "volume=${volume}" \
+        2> "$SCRATCH/docker.err") \
+        || evidence_fail docker-unavailable \
+            "cannot recheck users of agent ${agent} workspace volume"
+    [ -z "$users" ] \
+        || evidence_fail source-busy \
+            "agent ${agent} workspace volume became live during evidence export"
 done < "$SELECTED"
 
 # A repeated invocation key is ambiguous evidence. Input file order is not
@@ -454,6 +571,37 @@ FINAL_STATE=$(swarm_state_read "$STATE_FILE") \
     || evidence_fail state-unstable "${STATE_FILE} changed during evidence export"
 [ "$FINAL_STATE" = "$STATE" ] \
     || evidence_fail state-unstable "${STATE_FILE} changed during evidence export"
+
+ARCHIVE_TMP=$(mktemp "${RUNTIME_DIR}/.provider-evidence.XXXXXX" 2>/dev/null) \
+    || evidence_fail output-failed "cannot stage preserved evidence"
+META_TMP=$(mktemp "${RUNTIME_DIR}/.provider-evidence-meta.XXXXXX" 2>/dev/null) \
+    || evidence_fail output-failed "cannot stage preserved evidence metadata"
+chmod 600 "$ARCHIVE_TMP" "$META_TMP" 2>/dev/null \
+    || evidence_fail output-failed "cannot protect preserved evidence"
+cat "$SORTED" > "$ARCHIVE_TMP" 2>/dev/null \
+    || evidence_fail output-failed "cannot preserve evidence"
+ARCHIVE_SHA256=$(evidence_sha256 < "$ARCHIVE_TMP") \
+    || evidence_fail missing-tool "sha256sum or shasum is not installed"
+jq -cn --arg engagement "$ENGAGEMENT" --arg token "$TOKEN" \
+    --arg sha256 "$ARCHIVE_SHA256" \
+    '{schema:"swarm-core.provider-evidence-archive/v1",
+      engagement:$engagement,token:$token,sha256:$sha256}' > "$META_TMP" \
+    || evidence_fail output-failed "cannot stage preserved evidence metadata"
+if ! sync -f "$ARCHIVE_TMP" 2>/dev/null && ! sync; then
+    evidence_fail output-failed "cannot sync preserved evidence"
+fi
+if ! sync -f "$META_TMP" 2>/dev/null && ! sync; then
+    evidence_fail output-failed "cannot sync preserved evidence metadata"
+fi
+mv -f -- "$ARCHIVE_TMP" "$RUNTIME_DIR/provider-evidence.jsonl" \
+    || evidence_fail output-failed "cannot publish preserved evidence"
+ARCHIVE_TMP=""
+mv -f -- "$META_TMP" "$RUNTIME_DIR/provider-evidence.json" \
+    || evidence_fail output-failed "cannot publish preserved evidence metadata"
+META_TMP=""
+if ! sync -f "$RUNTIME_DIR" 2>/dev/null && ! sync; then
+    evidence_fail output-failed "cannot sync preserved evidence publication"
+fi
 
 cat "$SORTED" 2>/dev/null \
     || evidence_fail output-failed "cannot write evidence output"

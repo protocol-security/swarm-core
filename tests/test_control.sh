@@ -262,9 +262,11 @@ def check($name; c): if c then empty else $name end;
      and . == unique),
  check("engagement"; .engagement == null or (.engagement
      | obj(["id", "token", "started_at", "base_commit", "docker_daemon",
-            "revision", "complete", "target", "cleanup_checkpoint"])
+            "image_id", "revision", "complete", "target",
+            "cleanup_checkpoint"])
      and (.id | str) and (.token | ostr) and (.started_at | ostr)
      and (.base_commit | ostr) and (.docker_daemon | ostr)
+     and (.image_id | ostr)
      and (.revision | str) and (.complete | type == "boolean")
      and (.target == null or (.target
          | obj(["repo", "rev", "commit", "format", "base"])
@@ -574,7 +576,7 @@ rt_reset "$ENGAGED"
 rc=$(obs)
 obs_ok "an engagement, no bare repo" "$rc"
 assert_eq "  its fields" \
-    "{\"id\":\"e1\",\"token\":\"aaaaaaaaaaaaaaaa\",\"started_at\":\"2026-01-01T00:00:00Z\",\"base_commit\":\"$BASE\",\"docker_daemon\":\"daemon-a\",\"complete\":false,\"target\":null,\"cleanup_checkpoint\":null}" \
+    "{\"id\":\"e1\",\"token\":\"aaaaaaaaaaaaaaaa\",\"started_at\":\"2026-01-01T00:00:00Z\",\"base_commit\":\"$BASE\",\"docker_daemon\":\"daemon-a\",\"image_id\":null,\"complete\":false,\"target\":null,\"cleanup_checkpoint\":null}" \
     "$(q '.engagement | del(.revision)')"
 assert_eq "  a revision of 64 hex digits" "true" \
     "$(q '.engagement.revision | test("^[0-9a-f]{64}$")')"
@@ -607,6 +609,10 @@ rt_reset "$ENGAGED | .engagement_token = \"bbbbbbbbbbbbbbbb\""
 rc=$(obs)
 assert_eq "another state: another revision" "true" \
     "$([ "$(qr .engagement.revision)" != "$REV1" ] && echo true || echo false)"
+rt_reset "$ENGAGED | .image_id = \"sha256:"$(printf 'a%.0s' {1..64})"\""
+rc=$(obs)
+assert_eq "an immutable engagement image is observable" \
+    "sha256:$(printf 'a%.0s' {1..64})" "$(qr .engagement.image_id)"
 # A target, without and with a base.
 TGT='.target = {repo: "https://example.com/t.git", repo_physical: "x",
     rev: "main", commit: "'"$BASE"'", base_repo: null,

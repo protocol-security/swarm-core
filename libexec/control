@@ -242,6 +242,7 @@ else
          started_at: (.engagement_started_at | txt),
          base_commit: (.base_commit | txt),
          docker_daemon: (.docker_daemon | txt),
+         image_id: (.image_id | txt),
          target: (if has("target") | not then null else .target
             | {repo, rev, commit, format,
                base: (if .base_commit == null then null
@@ -537,7 +538,7 @@ control_observe() {
             || control_internal "cannot digest the state"
         engagement=$(printf '%s' "$engagement" | jq -c \
             --argjson complete "$complete" --arg revision "$revision" \
-            '{id, token, started_at, base_commit, docker_daemon,
+            '{id, token, started_at, base_commit, docker_daemon, image_id,
               revision: $revision, complete: $complete, target,
               cleanup_checkpoint}') \
             || control_internal "cannot print the engagement"

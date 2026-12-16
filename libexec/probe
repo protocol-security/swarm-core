@@ -254,7 +254,7 @@ while IFS= read -r profile; do
         and (.provider_code == null or (.provider_code | safe(200)))
         and (.provider_session_ids | type == "array" and length <= 64
              and all(.[]; session))
-        and (.identifiers | type == "array" and length <= 256
+        and (.identifiers | type == "array" and length <= 128
              and all(.[]; identifier));
       select(type == "object"
         and (keys | sort) == (["cli_version", "failure",

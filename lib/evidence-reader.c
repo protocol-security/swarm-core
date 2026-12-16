@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     logs = openat(workspace, "agent_logs",
                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (logs < 0) {
-        status = errno == ENOENT ? 0 : 41;
+        status = errno == ENOENT ? 46 : 41;
         goto done;
     }
     size_t filename_length = strlen(argv[1]);
@@ -96,6 +96,10 @@ int main(int argc, char **argv) {
             status = 45;
             goto done;
         }
+    }
+    if (!state_present) {
+        status = 45;
+        goto done;
     }
 
     evidence = openat(logs, argv[1],

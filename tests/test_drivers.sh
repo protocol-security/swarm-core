@@ -1181,6 +1181,7 @@ EOF
 cat > "$TMPDIR/codex-evidence-nested.jsonl" <<'EOF'
 {"type":"thread.started","thread_id":"thread-first"}
 {"type":"thread.started","thread_id":"thread-second"}
+{"type":"response.failed","request_id":"req-outside-terminal"}
 {"type":"turn.failed","error":{"message":"provider rejected the request","status":429,"code":"rate_limit_exceeded","request_id":"req-duplicate","details":{"request_id":"req-duplicate","trace_id":"trace-nested"}}}
 EOF
 CNESTED=$(HOME="$_codex_evidence_home" \
@@ -1193,16 +1194,18 @@ assert_eq "codex failure evidence keeps nested identifiers" "true" \
         and .http_status == 429
         and .provider_code == "rate_limit_exceeded"
         and .provider_session_ids == ["thread-first", "thread-second"]
-        and ([.identifiers[] | .key] == ["request_id", "request_id", "trace_id"])
-        and ([.identifiers[] | .value] == ["req-duplicate", "req-duplicate", "trace-nested"])
-        and ([.identifiers[] | .path] | length == 3)
+        and ([.identifiers[] | .key]
+            == ["request_id", "request_id", "request_id", "trace_id"])
+        and ([.identifiers[] | .value]
+            == ["req-outside-terminal", "req-duplicate", "req-duplicate", "trace-nested"])
+        and ([.identifiers[] | .path] | length == 4)
     ' <<< "$CNESTED" 2>/dev/null || echo false)"
 
 # Stderr-only provider failures retain each recognized spelling, including
 # header-style x-request-id and underscore-style trace_id.
 : > "$TMPDIR/codex-evidence-stderr.jsonl"
 cat > "$TMPDIR/codex-evidence-stderr.jsonl.err" <<'EOF'
-Error: upstream unavailable
+Error: upstream unavailable while processing PROHIBITED_PROMPT_CONTENT
 request id: req-from-stderr
 cf-ray: trace-from-stderr
 EOF
@@ -1212,12 +1215,15 @@ CSTDERR_EVIDENCE=$(HOME="$_codex_evidence_home" \
 assert_eq "codex failure evidence parses identifiers from all stderr lines" "true" \
     "$(jq -r '
         .source == "stderr"
-        and .message == "Error: upstream unavailable"
+        and .message == "provider service unavailable"
         and ([.identifiers[] | .key] == ["request id", "cf-ray"])
         and ([.identifiers[] | .value] == ["req-from-stderr", "trace-from-stderr"])
         and ([.identifiers[] | .source] == ["stderr", "stderr"])
         and (all(.identifiers[]; (.path | type == "string") and (.path | length > 0)))
     ' <<< "$CSTDERR_EVIDENCE" 2>/dev/null || echo false)"
+assert_eq "codex stderr evidence excludes raw provider text" "no" \
+    "$([[ "$CSTDERR_EVIDENCE" == *PROHIBITED_PROMPT_CONTENT* ]] \
+        && echo yes || echo no)"
 
 # Exact mounted credentials and recognizable token forms must never appear in
 # either the bounded message or identifier entries.
@@ -1245,6 +1251,17 @@ CEMPTY_EVIDENCE=$(HOME="$_codex_evidence_home" \
     2>/dev/null || true)
 assert_eq "codex failure evidence rejects an empty message" "" \
     "$CEMPTY_EVIDENCE"
+
+cat > "$TMPDIR/codex-evidence-malformed-terminal.jsonl" <<'EOF'
+{"type":"thread.started","thread_id":"thread-malformed"}
+{"type":"turn.failed","error":{"message":"truncated","request_id":"req-truncated"}
+EOF
+_codex_malformed_ec=0
+HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-malformed-terminal.jsonl" 1 \
+    >/dev/null 2>&1 || _codex_malformed_ec=$?
+assert_eq "codex failure evidence rejects malformed terminal JSON" "nonzero" \
+    "$([ "$_codex_malformed_ec" -ne 0 ] && echo nonzero || echo zero)"
 
 cat > "$TMPDIR/codex-evidence-control-message.jsonl" <<'EOF'
 {"type":"turn.failed","error":{"message":"line one\nline two","status":503}}
@@ -1286,6 +1303,18 @@ CODEX_GENERIC_EVIDENCE=$(
 ) || _codex_generic_ec=$?
 assert_eq "codex generic exit returns successful empty evidence" "0:" \
     "${_codex_generic_ec}:${CODEX_GENERIC_EVIDENCE}"
+
+cat > "$TMPDIR/codex-evidence-local-error.jsonl" <<'EOF'
+{"type":"thread.started","thread_id":"thread-local-error"}
+EOF
+cat > "$TMPDIR/codex-evidence-local-error.jsonl.err" <<'EOF'
+Error: failed to load local configuration
+EOF
+CODEX_LOCAL_EVIDENCE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-local-error.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex local stderr errors are not provider evidence" "" \
+    "$CODEX_LOCAL_EVIDENCE"
 
 # A valid message exactly at the 16 KiB boundary is retained. Malformed JSONL,
 # control-bearing identifiers, and identifiers over 200 characters are not.
