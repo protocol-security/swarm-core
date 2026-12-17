@@ -1452,6 +1452,31 @@ CPROBE_SESSIONS=$(_provider_project_sessions \
 assert_eq "provider session projection masks secrets and token shapes" \
     '["thread-safe"]' "$CPROBE_SESSIONS"
 
+# A profile-supplied API key is active in OPENAI_API_KEY inside the container
+# even when it is not present in the mounted auth JSON. It must be treated as
+# an exact credential in every evidence projection.
+_active_key="customCredentialValue"
+_active_key_evidence=$(jq -cn --arg key "$_active_key" '{
+    schema: "swarm-core.provider-failure/v1",
+    source: "turn.failed",
+    message: ("provider rejected " + $key),
+    http_status: 401,
+    provider_code: null,
+    provider_session_ids: [$key, "session-safe"],
+    identifiers: [{
+        key: "request_id",
+        path: ".error.request_id",
+        source: "turn.failed",
+        value: $key
+    }]
+}')
+CACTIVE_KEY=$(OPENAI_API_KEY="$_active_key" \
+    _provider_project_evidence "$_active_key_evidence" /nonexistent)
+assert_eq "provider projection masks the active API key outside auth JSON" \
+    '["provider rejected [REDACTED]",["session-safe"],"credential_like"]' \
+    "$(jq -c '[.message,.provider_session_ids,.identifiers[0].omitted]' \
+        <<< "$CACTIVE_KEY")"
+
 source "$DRIVERS_DIR/codex-cli.sh"
 
 # The 16 KiB limit is bytes, not Unicode code points. A multibyte message must
