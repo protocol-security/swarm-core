@@ -1933,6 +1933,7 @@ assert_eq "signal retry sets the guard only after correction" "true" \
     trap() {
         local command="${1:-}"
         shift
+        # shellcheck disable=SC2064  # The wrapper forwards its own arguments.
         builtin trap "$command" "$@"
         if [ "$command" = "_on_signal TERM" ] \
                 && ! $_stats_restore_signalled; then
