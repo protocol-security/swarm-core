@@ -115,10 +115,22 @@ if [ -n "$requested" ]; then
         2> "$PROBE_TMP/label.err") \
         || probe_fail 1 image-unavailable \
             "cannot read the driver set of ${requested}"
-    [ "$embedded" = "$DRIVERS" ] \
-        || probe_fail 1 image-mismatch \
-            "exact image ${requested} has driver set '${embedded}'," \
-            "expected '${DRIVERS}'"
+    remaining="$DRIVERS"
+    while [ -n "$remaining" ]; do
+        required="${remaining%%,*}"
+        case ",${embedded}," in
+            *",${required},"*) ;;
+            *)
+                probe_fail 1 image-mismatch \
+                    "exact image ${requested} has driver set '${embedded}'," \
+                    "missing required '${required}'" ;;
+        esac
+        if [ "$remaining" = "$required" ]; then
+            remaining=""
+        else
+            remaining="${remaining#*,}"
+        fi
+    done
 else
     IID_FILE="$PROBE_TMP/image.id"
     if ! docker build --iidfile "$IID_FILE" \

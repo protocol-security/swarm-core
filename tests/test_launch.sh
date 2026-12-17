@@ -4164,6 +4164,12 @@ case "$1" in
                 jq -r '"/\(.name)|\(.labels["swarm-core.project"] // "")|\(.labels["swarm-core.checkout"] // "")|\(.labels["swarm-core.engagement-token"] // "")"' <<< "$c" ;;
             *) printf '%s\n' "$c" ;;
         esac ;;
+    image)
+        [ "$2" = inspect ] || exit 99
+        case "$*" in
+            *'{{.Id}}'*) printf '%s\n' "$V_IMAGE_ID" ;;
+            *) printf '%s\n' fake ;;
+        esac ;;
     run)
         jq -nc '$ARGS.positional' --args -- "$@" >> "$d/argv.jsonl"
         fails run && exit 125
@@ -4181,6 +4187,7 @@ case "$1" in
             exit 1
         fi
         fails build && exit 1 ;;
+    tag) ;;
     stop)
         id="${*: -1}"
         if fails stop-gone; then
@@ -4217,6 +4224,8 @@ chmod +x "$_v_bin/docker"
 
 _v_checkout=$(swarm_checkout_path "$_st_repo")
 _v_img="start-repo-agent"
+_v_image_id="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+export V_IMAGE_ID="$_v_image_id"
 # Two agents in slim context, a post-process, and docker_args that try
 # to replace what the engine sets: auto-remove, a restart policy, a
 # name.
@@ -4305,6 +4314,8 @@ _v_eng=$(jq -r .engagement_id "$V_STATE" 2>/dev/null)
 _v_tok=$(jq -r .engagement_token "$V_STATE" 2>/dev/null)
 assert_eq "and a token of 16 hex digits" "true" \
     "$(grep -qE '^[0-9a-f]{16}$' <<< "$_v_tok" && echo true || echo false)"
+assert_eq "the engagement records its immutable image" "$_v_image_id" \
+    "$(jq -r .image_id "$V_STATE" 2>/dev/null)"
 assert_eq "one volume per agent" "2" \
     "$(find "$V_DIR/vols" -type f | wc -l | tr -d ' ')"
 for _v_i in 1 2; do
@@ -4358,8 +4369,10 @@ assert_eq "mounted after docker_args, with the policies and its name" "1" \
     "$(grep -F -- "|run --rm --restart always --name other -it --mount type=bind,src=$V_RT/upstream.git,dst=/upstream " "$V_DIR/log" | grep -cF -- " --mount type=volume,src=${_v_vol:-none},dst=/workspace --label swarm-core.engagement=${_v_eng} --label swarm-core.engagement-token=${_v_tok} --label swarm-core.role=interactive --label swarm-core.profile-index=1 --label swarm-core.agent-number= --restart no --rm=false --name ${_v_sess} " || true)"
 assert_eq "its session record names the daemon" "daemon=daemon-a" \
     "$(grep '^daemon=' "$V_RT/interactive-${_v_sess}.pending" 2>/dev/null)"
-assert_eq "joining builds the image too" "1" \
-    "$(grep -c '|build ' "$V_DIR/log" || true)"
+assert_eq "joining reuses the engagement's immutable image without rebuilding" \
+    "0|1" \
+    "$(grep -c '|build ' "$V_DIR/log" || true)|$(grep -cF \
+        "image inspect -f {{.Id}} $_v_image_id" "$V_DIR/log" || true)"
 
 # post-process: docker run fails here, which ends it before it waits.
 : > "$V_DIR/log"

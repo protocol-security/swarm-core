@@ -234,12 +234,13 @@ _extract_jsonl_stats() {
 # set. The recursive key match is deliberately restricted to credential
 # fields; unrelated account and workspace identifiers are not secrets.
 _provider_secret_values() {
-    local auth_json="${1:-}"
+    local auth_json="${1:-}" active_key="${OPENAI_API_KEY:-}"
     if [ ! -f "$auth_json" ]; then
-        printf '[]\n'
+        jq -cn --arg active_key "$active_key" \
+            '[$active_key | select(length > 0)]'
         return
     fi
-    jq -c '
+    jq -c --arg active_key "$active_key" '
         [
           paths(scalars) as $path
           | ($path[-1] | tostring | ascii_downcase) as $key
@@ -247,8 +248,11 @@ _provider_secret_values() {
           | getpath($path)
           | select(type == "string" and length > 0)
         ]
+        + [$active_key | select(length > 0)]
         | unique
-    ' "$auth_json" 2>/dev/null || printf '[]\n'
+    ' "$auth_json" 2>/dev/null \
+        || jq -cn --arg active_key "$active_key" \
+            '[$active_key | select(length > 0)]'
 }
 
 # Mask both exact mounted credentials and common bearer/API-token shapes.
