@@ -145,8 +145,13 @@ for name in "$IMAGE-1" "$IMAGE-post"; do
     docker cp "$name:/workspace/agent_logs" "$WORK/logs" >/dev/null
     stats=$(find "$WORK/logs" -name 'stats_agent_*.tsv' -print -quit)
     awk -F '\t' '
-        NF != 9 { exit 1 }
-        { count++; if ($2 <= 0 || $3 <= 0 || $4 <= 0 || $9 <= 0) exit 1 }
+        NF != 10 { exit 1 }
+        {
+            count++
+            if ($2 <= 0 || $3 <= 0 || $4 <= 0 || $9 <= 0 || $10 != 0) {
+                exit 1
+            }
+        }
         END { if (count == 0) exit 1 }
     ' "$stats"
     rm -rf "$WORK/logs"

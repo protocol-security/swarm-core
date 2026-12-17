@@ -17,6 +17,26 @@
 CLEANUP_DISCARD=false
 CLEANUP_ALLOW_UNHARVESTED=false
 CLEANUP_HELPER_LABEL="swarm-core.cleanup"
+CLEANUP_IMAGE_REF="${CLEANUP_IMAGE_REF:-${IMAGE_NAME:-}}"
+
+# Load the immutable image recorded for this engagement. State written by
+# older releases has no image_id and keeps using the lifecycle image tag.
+cleanup_image_ref_load() {
+    local state image
+    state=$(swarm_state_read "$STATE_FILE") || return 1
+    if ! image=$(jq -r '
+          if has("image_id") then
+            .image_id
+            | if type == "string"
+                 and test("^sha256:[0-9a-f]{64}$")
+              then . else error("invalid image_id") end
+          else "" end
+        ' <<< "$state" 2>/dev/null); then
+        echo "ERROR: invalid immutable image id in ${STATE_FILE}." >&2
+        return 1
+    fi
+    CLEANUP_IMAGE_REF="${image:-${IMAGE_NAME:-}}"
+}
 
 # Print STRING as lowercase hex (swarm_recovery_hex).
 cleanup_hex() {
@@ -210,6 +230,58 @@ cleanup_check_evidence() {
         return 1
     fi
 }
+# Preserve the normalized provider-failure rows before cleanup removes the
+# only workspace volumes that can contain them. The metadata is published
+# last by libexec/evidence, so a resumed cleanup accepts only a complete,
+# engagement-scoped archive.
+cleanup_provider_evidence_valid() {
+    local archive="$RUNTIME_DIR/provider-evidence.jsonl"
+    local meta="$RUNTIME_DIR/provider-evidence.json"
+    local state engagement token want got
+    [ ! -L "$archive" ] && [ -f "$archive" ] && [ -r "$archive" ] \
+        && [ ! -L "$meta" ] && [ -f "$meta" ] && [ -r "$meta" ] \
+        || return 1
+    state=$(swarm_state_read "$STATE_FILE") || return 1
+    engagement=$(printf '%s' "$state" | jq -er '.engagement_id | strings | select(length > 0)') \
+        || return 1
+    token=$(printf '%s' "$state" | jq -er '.engagement_token | strings | select(length > 0)') \
+        || return 1
+    want=$(jq -er --arg engagement "$engagement" --arg token "$token" '
+        select(.schema == "swarm-core.provider-evidence-archive/v1"
+               and .engagement == $engagement and .token == $token)
+        | .sha256 | strings | select(test("^[0-9a-f]{64}$"))
+        ' "$meta" 2>/dev/null) || return 1
+    got=$(swarm_sha256 < "$archive") || return 1
+    [ "$got" = "$want" ]
+}
+
+cleanup_preserve_provider_evidence() {
+    local checkpoint state
+    state=$(swarm_state_read "$STATE_FILE") || return 1
+    # Earlier states predate the explicit workload inventory and remain
+    # cleanable through their historical lifecycle contract.
+    if ! printf '%s' "$state" | jq -e '
+            .provider_evidence.schema
+            == "swarm-core.provider-evidence-inventory/v1"
+            ' >/dev/null 2>&1; then
+        return 0
+    fi
+    checkpoint=$(cleanup_checkpoint) || return 1
+    if [ "$checkpoint" != null ] && cleanup_provider_evidence_valid; then
+        return 0
+    fi
+    if ! "$SWARM_DIR/libexec/evidence" >/dev/null; then
+        echo "ERROR: cannot preserve provider-failure evidence; cleanup" \
+             "leaves the workspace volumes in place." >&2
+        return 1
+    fi
+    if ! cleanup_provider_evidence_valid; then
+        echo "ERROR: provider-failure evidence was not archived completely;" \
+             "cleanup leaves the workspace volumes in place." >&2
+        return 1
+    fi
+}
+
 
 # The target snapshot, RUNTIME_DIR/target.git, is a copy of the audit
 # target that start made; nothing of the engagement's work is in it.
@@ -450,7 +522,8 @@ cleanup_scan() {
             # shellcheck disable=SC2034  # read by swarm_scan_volume
             SWARM_SCAN_DOCKER_ARGS=(--name "${PROJECT}-cleanup-scan-${tag}-$$"
                 --label "${CLEANUP_HELPER_LABEL}=${PROJECT}")
-            if swarm_scan_volume "$path" "$IMAGE_NAME" "${context:-full}" \
+            if swarm_scan_volume "$path" "$CLEANUP_IMAGE_REF" \
+                    "${context:-full}" \
                     "$out" "" cleanup 2>"$out.err"; then
                 # shellcheck disable=SC2034
                 SWARM_SCAN_DOCKER_ARGS=()
@@ -631,7 +704,7 @@ cleanup_delete_host() {
             --user 0 --entrypoint sh --name "$name" \
             --label "${CLEANUP_HELPER_LABEL}=${PROJECT}" \
             --mount "type=bind,src=${RUNTIME_DIR},dst=/runtime" \
-            "$IMAGE_NAME" -c '
+            "$CLEANUP_IMAGE_REF" -c '
                 t="/runtime/$1"
                 [ -f "$t/.swarm-cleanup-$2" ] \
                     && [ "$(cat "$t/.swarm-cleanup-$2")" = "$2" ] \
@@ -812,6 +885,7 @@ HELP
         return 0
     fi
     swarm_legacy_refuse "$RUNTIME_DIR" "$STATE_FILE" || return 1
+    cleanup_image_ref_load || return 1
     swarm_engagement_daemon_check "$STATE_FILE" || return 1
     cleanup_settle_helpers || return 1
     cleanup_no_pending || return 1
@@ -846,6 +920,7 @@ HELP
     # still there: a refusal here (work outside Git's history, storage)
     # leaves every container, its logs and its volume as they were.
     cleanup_none_running || return 1
+    cleanup_preserve_provider_evidence || return 1
     mkdir "$RETIRE_SCRATCH/first" || return 1
     cleanup_examine "$RETIRE_SCRATCH/first" || return 1
 
@@ -862,12 +937,11 @@ HELP
         return 1
     fi
 
-    # The images the build kept for the containers can go now.
-    cleanup_drop_kept_images
 
     # Then everything again, the volumes now free: nothing checked
     # before retire is trusted after it.
     cleanup_examine "$RETIRE_SCRATCH" free || return 1
+
     local total="$CLEANUP_TOTAL" n kind path mode dir
 
     # Preserve every source under a new snapshot, then verify the
@@ -1086,8 +1160,13 @@ HELP
         [ -e "$f" ] || [ -L "$f" ] || continue
         rm -f "$f" || return 1
     done
+    # Clear the engagement while its recorded image is still available. A keep
+    # name may be that image's final reference; if clearing state fails, the
+    # retry must still be able to use it. Removing keep names is warning-only
+    # housekeeping after the durable lifecycle transition.
     swarm_state_update "$STATE_FILE" '{schema: .schema, project: .project,
         repo_root: .repo_root}' || return 1
+    cleanup_drop_kept_images
     echo "Cleaned up engagement ${engagement}."
     echo "Recovery refs: ${base}/ (what each s<n> was: git cat-file" \
          "blob ${sources_ref})."

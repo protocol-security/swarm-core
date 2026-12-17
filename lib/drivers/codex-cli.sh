@@ -19,9 +19,16 @@ agent_version() {
 }
 
 agent_codex_daybreak_args() {
-    if [ "${CODEX_DAYBREAK:-}" = "1" ]; then
-        printf '%s\n' '-c' 'daybreak=true'
-    fi
+    local access_program="${1:-}"
+    case "$access_program" in
+        "") ;;
+        daybreak_blue)
+            printf '%s\n' '--cyber-access-program' 'daybreak_blue' ;;
+        *)
+            echo "ERROR: unsupported Codex access_program:" \
+                 "${access_program}." >&2
+            return 1 ;;
+    esac
 }
 
 # Run one agent session.
@@ -42,9 +49,11 @@ agent_run() {
         effort_args=(-c "model_reasoning_effort=\"${CODEX_EFFORT}\"")
     fi
     local daybreak_args=() daybreak_arg
+    agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}" \
+        >/dev/null || return 1
     while IFS= read -r daybreak_arg; do
         daybreak_args+=("$daybreak_arg")
-    done < <(agent_codex_daybreak_args)
+    done < <(agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}")
 
     # _run_reaped puts codex in its own process group and SIGKILLs
     # the group after codex exits, so surviving children (MCP
@@ -77,9 +86,11 @@ agent_interactive_run() {
         effort_args=(-c "model_reasoning_effort=\"${CODEX_EFFORT}\"")
     fi
     local daybreak_args=() daybreak_arg
+    agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}" \
+        >/dev/null || return 1
     while IFS= read -r daybreak_arg; do
         daybreak_args+=("$daybreak_arg")
-    done < <(agent_codex_daybreak_args)
+    done < <(agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}")
 
     if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
         printf 'Profile prompt is available at %s\n' "$prompt_file"
@@ -91,6 +102,31 @@ agent_interactive_run() {
         --skip-git-repo-check \
         "${effort_args[@]+"${effort_args[@]}"}" \
         "${daybreak_args[@]+"${daybreak_args[@]}"}"
+}
+
+# Issue the bounded, harmless provider probe and retain its JSONL stream.
+# Args: <model> <output_log>
+agent_probe() {
+    local model="$1" output_log="$2"
+    local effort_args=()
+    if [ -n "${CODEX_EFFORT:-}" ]; then
+        effort_args=(-c "model_reasoning_effort=\"${CODEX_EFFORT}\"")
+    fi
+    local access_args=() access_arg
+    agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}" \
+        >/dev/null || return 1
+    while IFS= read -r access_arg; do
+        access_args+=("$access_arg")
+    done < <(agent_codex_daybreak_args "${SWARM_ACCESS_PROGRAM:-}")
+
+    _run_reaped "$output_log" codex exec \
+        --dangerously-bypass-approvals-and-sandbox \
+        -m "$model" \
+        --json \
+        --skip-git-repo-check \
+        "${effort_args[@]+"${effort_args[@]}"}" \
+        "${access_args[@]+"${access_args[@]}"}" \
+        "Reply with OK only."
 }
 
 # Write agent-specific settings and authenticate.
@@ -263,6 +299,196 @@ agent_detect_fatal() {
     fi
 }
 
+# Emit one privacy-bounded terminal provider failure, or no output when the
+# invocation has no provider failure evidence.
+# Args: <logfile> <exit_code>
+agent_failure_evidence() {
+    local logfile="$1" exit_code="${2:-0}"
+    local auth_json="${CODEX_AUTH_JSON:-${HOME}/.codex/auth.json}"
+    local summary terminal selected source message masked identifiers sessions evidence
+    local secrets stderr_capture stderr_line stderr_identifiers
+    local stderr_message="provider request failed"
+
+    secrets=$(_provider_secret_values "$auth_json")
+    summary=$(jq -Rcn --argjson secrets "$secrets" '
+      def token_shaped:
+        test("(?i)^(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})$");
+      def json_path($path):
+        reduce $path[] as $part
+          ("";
+           if ($part | type) == "number" then . + "[" + ($part | tostring) + "]"
+           elif ($part | test("^[A-Za-z_][A-Za-z0-9_-]*$"))
+           then . + "." + $part
+           else . + "[" + ($part | tojson) + "]"
+           end);
+      def identifier_entries($event; $source):
+        [$event
+         | paths(scalars) as $path
+         | ($path[-1] | tostring) as $key
+         | ($key | ascii_downcase | gsub("[ _-]"; "")) as $normalized
+         | select($normalized == "requestid"
+                  or $normalized == "xrequestid"
+                  or $normalized == "traceid"
+                  or $normalized == "cfray")
+         | getpath($path)
+         | select(type == "string" and length > 0 and length <= 200)
+         | select(test("[[:cntrl:]]") | not)
+         | . as $value
+         | ({key: $key, path: json_path($path), source: $source}
+            + if (($secrets | index($value)) != null or ($value | token_shaped))
+              then {omitted: "credential_like"}
+              else {value: $value}
+              end)];
+      reduce inputs as $line
+        ({identifiers: [], sessions: [], terminal: null, selected: null,
+          malformed: 0};
+         ($line | try fromjson catch null) as $event
+         | if $event == null
+           then .malformed += 1
+           else
+             ($event.type // "") as $source
+             | if $source == "thread.started"
+                    and ($event.thread_id | type) == "string"
+                    and ($event.thread_id | length) > 0
+                    and ($event.thread_id | length) <= 200
+                    and (($event.thread_id | test("[[:cntrl:]]")) | not)
+               then .sessions += [$event.thread_id]
+               else .
+               end
+             | .identifiers += identifier_entries($event; $source)
+             | if (.identifiers | length) > 128
+               then error("too many provider identifiers")
+               else .
+               end
+             | if ($source == "turn.failed"
+                   or $source == "error"
+                   or $source == "turn.completed")
+               then .terminal = $source
+               | .malformed = 0
+               | .selected = (
+                   if $source == "turn.failed" or $source == "error"
+                   then {source: $source, event: $event,
+                         identifiers: .identifiers, sessions: .sessions}
+                   else null
+                   end)
+               else .
+               end
+           end)
+      | if .malformed > 0
+        then error("malformed terminal provider event")
+        elif (.sessions | length) > 64
+        then error("too many provider sessions")
+        else .
+        end
+    ' "$logfile" 2>/dev/null) || return 1
+    terminal=$(jq -r '.terminal // empty' <<< "$summary")
+    selected=$(jq -c '.selected // empty' <<< "$summary")
+    stderr_capture=$(head -c 1048576 "${logfile}.err" 2>/dev/null || true)
+    stderr_identifiers=$(jq -cn \
+        --arg capture "$stderr_capture" \
+        --argjson secrets "$secrets" '
+      def token_shaped:
+        test("(?i)^(sk-(proj-)?[A-Za-z0-9._-]{8,}|Bearer[[:space:]]+[A-Za-z0-9._~+/-]{8,}={0,2}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})$");
+      [
+        $capture
+        | scan("(?i)(x-request-id|request[ _-]?id|trace[ _-]?id|cf-ray)[[:space:]]*[:=][[:space:]]*([^,;[:space:]]+)")
+        | .[0] as $key
+        | .[1] as $value
+        | select($value | length > 0 and length <= 200)
+        | select($value | test("[[:cntrl:]]") | not)
+        | ({key: $key, path: "$stderr", source: "stderr"}
+           + if (($secrets | index($value)) != null or ($value | token_shaped))
+             then {omitted: "credential_like"}
+             else {value: $value}
+             end)
+      ]
+    ') || return 1
+
+    if [ -n "$selected" ]; then
+        source=$(jq -r '.source' <<< "$selected")
+        message=$(jq -er '
+            (.event.error.message // .event.message // null) as $message
+            | if ($message | type) != "string"
+              then "provider error"
+              elif ($message | length) == 0
+                   or ($message | test("[[:cntrl:]]"))
+              then error("unsafe provider message")
+              else $message
+              end
+        ' <<< "$selected") || return 0
+        masked=$(_provider_mask_text "$message" "$auth_json")
+        identifiers=$(jq -c --argjson stderr "$stderr_identifiers" '
+            reduce (.identifiers + $stderr)[] as $identifier
+              ([]; if index($identifier) == null
+                   then . + [$identifier] else . end)
+            | if length > 128 then error("too many provider identifiers") else . end
+            ' <<< "$selected") || return 1
+        sessions=$(jq -c '.sessions' <<< "$selected")
+
+        evidence=$(jq -cn \
+            --arg schema "swarm-core.provider-failure/v1" \
+            --arg source "$source" \
+            --arg message "$masked" \
+            --argjson event "$(jq -c '.event' <<< "$selected")" \
+            --argjson sessions "$sessions" \
+            --argjson identifiers "$identifiers" '
+          {
+            schema: $schema,
+            source: $source,
+            message: $message,
+            http_status:
+              ($event.error.http_status // $event.error.status
+               // $event.http_status // $event.status // null),
+            provider_code:
+              ($event.error.code // $event.provider_code
+               // $event.code // null),
+            provider_session_ids: $sessions,
+            identifiers: $identifiers
+          }
+        ')
+        _provider_project_evidence "$evidence" "$auth_json"
+        return
+    fi
+
+    # Successful calls and generic process exits do not become provider
+    # evidence, regardless of incidental warnings in stderr.
+    if [ "$exit_code" -eq 0 ] || [ "$terminal" = "turn.completed" ]; then
+        return 0
+    fi
+
+    stderr_line=$(grep -i \
+        'unauthorized\|forbidden\|rate.limit\|too many requests\|quota\|service unavailable\|upstream unavailable\|bad gateway\|gateway timeout\|x-request-id\|request[ _-]*id\|trace[ _-]*id\|cf-ray\|http[ /:]*[45][0-9][0-9]\|status[ :]*[45][0-9][0-9]' \
+        <<< "$stderr_capture" | head -1 || true)
+    [ -n "$stderr_line" ] || return 0
+
+    if grep -qi 'unauthorized\|forbidden' <<< "$stderr_line"; then
+        stderr_message="provider authentication failed"
+    elif grep -qi \
+            'rate.limit\|too many requests\|quota\|http[ /:]*429\|status[ :]*429' \
+            <<< "$stderr_line"; then
+        stderr_message="provider rate limited the request"
+    elif grep -qi \
+            'service unavailable\|upstream unavailable\|bad gateway\|gateway timeout\|http[ /:]*5[0-9][0-9]\|status[ :]*5[0-9][0-9]' \
+            <<< "$stderr_line"; then
+        stderr_message="provider service unavailable"
+    fi
+    masked="$stderr_message"
+    evidence=$(jq -cn \
+        --arg message "$masked" \
+        --argjson identifiers "$stderr_identifiers" '
+      {
+        schema: "swarm-core.provider-failure/v1",
+        source: "stderr",
+        message: $message,
+        http_status: null,
+        provider_code: null,
+        provider_session_ids: [],
+        identifiers: $identifiers
+      }
+    ')
+    _provider_project_evidence "$evidence" "$auth_json"
+}
+
 # Detect retriable errors.
 # Returns non-empty string if the error is retriable, empty if fatal.
 # Args: <logfile> <exit_code>
@@ -292,18 +518,15 @@ agent_is_retriable() {
     return 0
 }
 
-# Map effort to Codex config override.
-# Args: <effort>
+# Map effort and the explicit access program to container environment.
+# Args: <effort> [access_program]
 agent_docker_env() {
-    local effort="${1:-}"
+    local effort="${1:-}" access_program="${2:-}"
+    agent_codex_daybreak_args "$access_program" >/dev/null || return 1
     if [ -n "$effort" ]; then
         printf -- '-e\nCODEX_EFFORT=%s\n' "$effort"
     fi
-    if [ "${CODEX_DAYBREAK:-}" = "1" ]; then
-        printf -- '-e\nCODEX_DAYBREAK=1\n'
-    else
-        printf -- '-e\nCODEX_DAYBREAK=0\n'
-    fi
+    printf -- '-e\nSWARM_ACCESS_PROGRAM=%s\n' "$access_program"
 }
 
 # Resolve auth credentials and emit Docker flags.

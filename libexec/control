@@ -28,8 +28,8 @@ control_usage() {
         "" \
         "Queries: version, observe." \
         "Actions: start, stop, wait, post-process, retire, cleanup," \
-        "         interactive, chat, shell (swarm's), and harvest" \
-        "         (swarm harvest)." \
+        "         interactive, chat, shell (swarm's), harvest" \
+        "         (swarm harvest), probe --profiles FILE, and export-evidence." \
         "" \
         "USAGE, CONTROL INTERFACE, documents each one."
 }
@@ -111,6 +111,12 @@ case "$CONTROL_CMD" in
         exec "$SWARM_DIR/bin/swarm" "$CONTROL_CMD" "$@" ;;
     harvest)
         exec "$SWARM_DIR/libexec/harvest" "$@" ;;
+    probe)
+        exec "$SWARM_DIR/libexec/probe" "$@" ;;
+    export-evidence)
+        [ $# -eq 0 ] \
+            || control_fail 2 usage "export-evidence takes no arguments"
+        exec "$SWARM_DIR/libexec/evidence" ;;
     version)
         [ $# -eq 0 ] || control_fail 2 usage "version takes no arguments"
         control_version
@@ -217,9 +223,12 @@ CONTROL_STATE_JQ='
 def os: . == null or type == "string";
 def txt: if . == null or . == "" then null else . end;
 if ([.repo_root, .project, .engagement_id, .engagement_token,
-        .engagement_started_at, .base_commit, .docker_daemon]
+        .engagement_started_at, .base_commit, .docker_daemon, .image_id]
         | all(os)) | not
 then error("a field is not a string")
+elif has("image_id")
+        and (.image_id | test("^sha256:[0-9a-f]{64}$") | not)
+then error("the image id is malformed")
 elif has("cleanup") and ((.cleanup | type) != "object"
         or (.cleanup.started_at | type) != "string"
         or (.cleanup.runs | type) != "array")
@@ -233,6 +242,7 @@ else
          started_at: (.engagement_started_at | txt),
          base_commit: (.base_commit | txt),
          docker_daemon: (.docker_daemon | txt),
+         image_id: (.image_id | txt),
          target: (if has("target") | not then null else .target
             | {repo, rev, commit, format,
                base: (if .base_commit == null then null
@@ -528,7 +538,7 @@ control_observe() {
             || control_internal "cannot digest the state"
         engagement=$(printf '%s' "$engagement" | jq -c \
             --argjson complete "$complete" --arg revision "$revision" \
-            '{id, token, started_at, base_commit, docker_daemon,
+            '{id, token, started_at, base_commit, docker_daemon, image_id,
               revision: $revision, complete: $complete, target,
               cleanup_checkpoint}') \
             || control_internal "cannot print the engagement"

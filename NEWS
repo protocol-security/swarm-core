@@ -1,5 +1,30 @@
 swarm-core NEWS -- history of user-visible changes.
 
+Unreleased
+
+  - Export privacy-bounded provider-failure rows from uniquely owned numbered
+    and post-process workspaces with 'swarm control --interface
+    swarm-core.control/v1 export-evidence'. Publish a durable clean empty
+    stream before workspace setup, then mark evidence pending before every
+    provider invocation and fail export until extraction proves that no
+    terminal provider failure occurred or its row is durable. Retain bounded
+    request, trace, and provider session identifiers across bounded JSON
+    events and stderr lines while excluding credentials, raw prompts,
+    responses, tool output, reasoning, and complete provider events. Cap each
+    durable workload stream at 1 MiB and stop provider work rather than mark
+    evidence clean when another row would exceed it. Validate all rows and
+    ownership before writing output, and preserve a complete engagement-scoped
+    archive before cleanup deletes its workspace volumes.
+  - Select Codex Daybreak only with
+    '"access_program": "daybreak_blue"'; remove CODEX_DAYBREAK. Add the
+    swarm-core.control/v1 probe action with a fixed harmless prompt, stable
+    profile deduplication and ordering, bounded results, and strict reuse of a
+    full immutable SWARM_IMAGE_ID whose label matches the canonical complete
+    driver set. Persist that image ID and fail closed on missing or mismatched
+    images.
+  - Append cut_short to session stats, count per-agent and total
+    cut_short_sessions, and continue reading legacy nine-column stats rows.
+
 0.27.0 (2026-12-10)
 
   - Let eligible Codex accounts and models opt in to Daybreak for agents and

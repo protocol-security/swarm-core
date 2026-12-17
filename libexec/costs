@@ -73,16 +73,30 @@ read_agent_stats() {
     docker cp "${id}:/workspace/${stats_file}" "$tmpf" 2>/dev/null || true
     if [ ! -s "$tmpf" ]; then
         rm -f "$tmpf"
-        echo "0 0 0 0 0 0 0"
+        echo "0 0 0 0 0 0 0 0"
         return
     fi
-    awk -F'\t' '{
+    if ! awk -F'\t' '
+    {
+        if ((NF != 9 && NF != 10) ||
+                (NF == 10 && $10 !~ /^[01]$/)) {
+            invalid = 1
+            next
+        }
         cost += $2; tok_in += $3; tok_out += $4;
-        cache += $5; dur += $7; turns += $9; sessions++
-    } END {
-        printf "%s %d %d %d %d %d %d\n",
-            cost, tok_in, tok_out, cache, dur, turns, sessions
-    }' "$tmpf"
+        cache += $5; dur += $7; turns += $9;
+        cut_short += (NF == 10 ? $10 : 0); sessions++
+    }
+    END {
+        if (invalid) {
+            exit 1
+        }
+        printf "%s %d %d %d %d %d %d %d\n",
+            cost, tok_in, tok_out, cache, dur, turns, sessions, cut_short
+    }' "$tmpf"; then
+        rm -f "$tmpf"
+        return 1
+    fi
     rm -f "$tmpf"
 }
 
@@ -124,6 +138,7 @@ total_cache=0
 total_dur=0
 total_turns=0
 total_sessions=0
+total_cut_short=0
 json_agents="["
 
 if ! $JSON_MODE; then
@@ -159,6 +174,7 @@ while read -r cname cid; do
     a_dur=$(echo "$stats" | awk '{print $5}')
     a_turns=$(echo "$stats" | awk '{print $6}')
     a_sessions=$(echo "$stats" | awk '{print $7}')
+    a_cut_short=$(echo "$stats" | awk '{print $8}')
 
     total_cost=$(echo "$total_cost + $a_cost" | bc)
     total_in=$((total_in + a_in))
@@ -167,6 +183,7 @@ while read -r cname cid; do
     total_dur=$((total_dur + a_dur))
     total_turns=$((total_turns + a_turns))
     total_sessions=$((total_sessions + a_sessions))
+    total_cut_short=$((total_cut_short + a_cut_short))
 
     dur_s=$((a_dur / 1000))
 
@@ -180,7 +197,8 @@ while read -r cname cid; do
         json_agents="${json_agents}{\"id\":${id_json},\"model\":\"${model}\",\"effort\":\"${effort}\",\"state\":\"${state}\","
         json_agents="${json_agents}\"cost_usd\":${a_cost},\"input_tokens\":${a_in},"
         json_agents="${json_agents}\"output_tokens\":${a_out},\"cache_read_tokens\":${a_cache},"
-        json_agents="${json_agents}\"duration_ms\":${a_dur},\"turns\":${a_turns},\"sessions\":${a_sessions}}"
+        json_agents="${json_agents}\"duration_ms\":${a_dur},\"turns\":${a_turns},\"sessions\":${a_sessions},"
+        json_agents="${json_agents}\"cut_short_sessions\":${a_cut_short}}"
     else
         printf "%-4s %-20s \$%8.4f %10s %10s %6s %8s %8s\n" \
             "$agent_id" "$short" "$a_cost" \
@@ -193,9 +211,10 @@ json_agents="${json_agents}]"
 
 if $JSON_MODE; then
     total_cost_json=$(printf '%.6f' "$total_cost")
-    printf '{"agents":%s,"total":{"cost_usd":%s,"input_tokens":%d,"output_tokens":%d,"cache_read_tokens":%d,"duration_ms":%d,"turns":%d,"sessions":%d}}\n' \
+    printf '{"agents":%s,"total":{"cost_usd":%s,"input_tokens":%d,"output_tokens":%d,"cache_read_tokens":%d,"duration_ms":%d,"turns":%d,"sessions":%d,"cut_short_sessions":%d}}\n' \
         "$json_agents" "$total_cost_json" "$total_in" "$total_out" \
-        "$total_cache" "$total_dur" "$total_turns" "$total_sessions"
+        "$total_cache" "$total_dur" "$total_turns" "$total_sessions" \
+        "$total_cut_short"
 else
     printf "%s\n" "$(printf '%.0s─' $(seq 1 82))"
     t_dur_s=$((total_dur / 1000))
@@ -203,8 +222,9 @@ else
         "" "TOTAL" "$total_cost" \
         "$(format_tokens "$total_in")" "$(format_tokens "$total_out")" \
         "$(format_tokens "$total_cache")" "$total_turns" "$(format_duration "$t_dur_s")"
-    printf "\n%d agents, %d sessions, \$%.4f total cost\n" \
-        "$(echo "$containers" | wc -l)" "$total_sessions" "$total_cost"
+    printf "\n%d agents, %d sessions, %d cut-short sessions," \
+        "$(echo "$containers" | wc -l)" "$total_sessions" "$total_cut_short"
+    printf " \$%.4f total cost\n" "$total_cost"
 fi
 # The run got to its end (see costs_exit_trap).
 COSTS_EXIT_OK=true

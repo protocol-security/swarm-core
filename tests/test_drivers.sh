@@ -372,7 +372,8 @@ assert_contains "cc docker_env has CLAUDE_CODE_EFFORT_LEVEL" \
     "CLAUDE_CODE_EFFORT_LEVEL=high" "$ENV_OUT"
 
 ENV_EMPTY=$(agent_docker_env "")
-assert_eq "cc docker_env empty effort" "" "$ENV_EMPTY"
+assert_eq "cc docker_env clears access program" \
+    $'-e\nSWARM_ACCESS_PROGRAM=' "$ENV_EMPTY"
 
 # ============================================================
 echo ""
@@ -381,7 +382,8 @@ echo "=== 14. agent_docker_env — Fake driver ==="
 source "$DRIVERS_DIR/fake.sh"
 
 FAKE_ENV=$(agent_docker_env "high")
-assert_eq "fake docker_env is no-op" "" "$FAKE_ENV"
+assert_eq "fake docker_env clears access program" \
+    $'-e\nSWARM_ACCESS_PROGRAM=' "$FAKE_ENV"
 
 # ============================================================
 echo ""
@@ -638,7 +640,8 @@ AGY_ENV=$(agent_docker_env "high")
 assert_contains "antigravity docker_env forwards effort" \
     "ANTIGRAVITY_EFFORT=high" "$AGY_ENV"
 AGY_ENV_EMPTY=$(agent_docker_env "")
-assert_eq "antigravity docker_env empty effort" "" "$AGY_ENV_EMPTY"
+assert_eq "antigravity docker_env clears access program" \
+    $'-e\nSWARM_ACCESS_PROGRAM=' "$AGY_ENV_EMPTY"
 
 # ============================================================
 echo ""
@@ -1165,6 +1168,310 @@ assert_eq "codex clean not flagged" "" "$CCLEAN"
 
 # ============================================================
 echo ""
+echo "=== 33a. Codex driver — provider failure evidence ==="
+
+_codex_evidence_home="$TMPDIR/codex-evidence-home"
+mkdir -p "$_codex_evidence_home/.codex"
+cat > "$_codex_evidence_home/.codex/auth.json" <<'EOF'
+{"tokens":{"access_token":"fake-access-token-Task1","refresh_token":"fake-refresh-token-Task1","id_token":"fake-id-token-Task1"},"OPENAI_API_KEY":"sk-fake-auth-Task1"}
+EOF
+
+# Preserve repeated request identifiers at their distinct JSON paths and keep
+# provider session IDs in the order in which Codex reported them.
+cat > "$TMPDIR/codex-evidence-nested.jsonl" <<'EOF'
+{"type":"thread.started","thread_id":"thread-first"}
+{"type":"thread.started","thread_id":"thread-second"}
+{"type":"response.failed","request_id":"req-outside-terminal"}
+{"type":"turn.failed","error":{"message":"provider rejected the request","status":429,"code":"rate_limit_exceeded","request_id":"req-duplicate","details":{"request_id":"req-duplicate","trace_id":"trace-nested"}}}
+EOF
+CNESTED=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-nested.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence keeps nested identifiers" "true" \
+    "$(jq -r '
+        .schema == "swarm-core.provider-failure/v1"
+        and .source == "turn.failed"
+        and .http_status == 429
+        and .provider_code == "rate_limit_exceeded"
+        and .provider_session_ids == ["thread-first", "thread-second"]
+        and ([.identifiers[] | .key]
+            == ["request_id", "request_id", "request_id", "trace_id"])
+        and ([.identifiers[] | .value]
+            == ["req-outside-terminal", "req-duplicate", "req-duplicate", "trace-nested"])
+        and ([.identifiers[] | .path] | length == 4)
+    ' <<< "$CNESTED" 2>/dev/null || echo false)"
+
+# Stderr-only provider failures retain each recognized spelling, including
+# header-style x-request-id and underscore-style trace_id.
+: > "$TMPDIR/codex-evidence-stderr.jsonl"
+cat > "$TMPDIR/codex-evidence-stderr.jsonl.err" <<'EOF'
+Error: upstream unavailable while processing PROHIBITED_PROMPT_CONTENT
+request id: req-from-stderr
+cf-ray: trace-from-stderr
+EOF
+CSTDERR_EVIDENCE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-stderr.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence parses identifiers from all stderr lines" "true" \
+    "$(jq -r '
+        .source == "stderr"
+        and .message == "provider service unavailable"
+        and ([.identifiers[] | .key] == ["request id", "cf-ray"])
+        and ([.identifiers[] | .value] == ["req-from-stderr", "trace-from-stderr"])
+        and ([.identifiers[] | .source] == ["stderr", "stderr"])
+        and (all(.identifiers[]; (.path | type == "string") and (.path | length > 0)))
+    ' <<< "$CSTDERR_EVIDENCE" 2>/dev/null || echo false)"
+assert_eq "codex stderr evidence excludes raw provider text" "no" \
+    "$([[ "$CSTDERR_EVIDENCE" == *PROHIBITED_PROMPT_CONTENT* ]] \
+        && echo yes || echo no)"
+
+# Exact mounted credentials and recognizable token forms must never appear in
+# either the bounded message or identifier entries.
+cat > "$TMPDIR/codex-evidence-auth.jsonl" <<'EOF'
+{"type":"turn.failed","error":{"message":"access fake-access-token-Task1 refresh fake-refresh-token-Task1 bearer sk-proj-token-shaped-Task1","code":"invalid_auth","request_id":"fake-refresh-token-Task1","trace_id":"trace-public"}}
+EOF
+CAUTH_EVIDENCE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-auth.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence masks auth values" "true" \
+    "$(jq -r --arg raw "$CAUTH_EVIDENCE" '
+        (($raw | contains("fake-access-token-Task1")) | not)
+        and (($raw | contains("fake-refresh-token-Task1")) | not)
+        and (($raw | contains("sk-proj-token-shaped-Task1")) | not)
+        and ([.identifiers[] | select(.key == "request_id")]
+            == [{"key":"request_id","path":".error.request_id","source":"turn.failed","omitted":"credential_like"}])
+        and ([.identifiers[] | select(.key == "trace_id") | .value] == ["trace-public"])
+    ' <<< "$CAUTH_EVIDENCE" 2>/dev/null || echo false)"
+
+cat > "$TMPDIR/codex-evidence-empty-message.jsonl" <<'EOF'
+{"type":"turn.failed","error":{"message":"","status":503}}
+EOF
+CEMPTY_EVIDENCE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-empty-message.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence rejects an empty message" "" \
+    "$CEMPTY_EVIDENCE"
+
+cat > "$TMPDIR/codex-evidence-malformed-terminal.jsonl" <<'EOF'
+{"type":"thread.started","thread_id":"thread-malformed"}
+{"type":"turn.failed","error":{"message":"truncated","request_id":"req-truncated"}
+EOF
+_codex_malformed_ec=0
+HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-malformed-terminal.jsonl" 1 \
+    >/dev/null 2>&1 || _codex_malformed_ec=$?
+assert_eq "codex failure evidence rejects malformed terminal JSON" "nonzero" \
+    "$([ "$_codex_malformed_ec" -ne 0 ] && echo nonzero || echo zero)"
+
+cat > "$TMPDIR/codex-evidence-control-message.jsonl" <<'EOF'
+{"type":"turn.failed","error":{"message":"line one\nline two","status":503}}
+EOF
+CCONTROL_EVIDENCE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-control-message.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence rejects a control-bearing message" "" \
+    "$CCONTROL_EVIDENCE"
+
+# A completed call is not failure evidence even if stderr contains provider
+# terminology or identifiers.
+cat > "$TMPDIR/codex-evidence-success.jsonl" <<'EOF'
+{"type":"thread.started","thread_id":"thread-success"}
+{"type":"turn.completed","turn_id":"turn-success","usage":{"input_tokens":1,"output_tokens":1,"cached_input_tokens":0}}
+EOF
+cat > "$TMPDIR/codex-evidence-success.jsonl.err" <<'EOF'
+Warning: prior retry had x-request-id: req-not-a-failure
+EOF
+CSUCCESS_EVIDENCE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-success.jsonl" 0 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence excludes successful calls" "" \
+    "$CSUCCESS_EVIDENCE"
+
+# A signal-like generic exit has no provider evidence when neither stream
+# contains a terminal provider failure. Empty evidence is a successful result.
+cat > "$TMPDIR/codex-evidence-generic-exit.jsonl" <<'EOF'
+{"type":"thread.started","thread_id":"thread-generic-exit"}
+EOF
+cat > "$TMPDIR/codex-evidence-generic-exit.jsonl.err" <<'EOF'
+Process terminated by signal 15
+EOF
+_codex_generic_ec=0
+CODEX_GENERIC_EVIDENCE=$(
+    HOME="$_codex_evidence_home" \
+        agent_failure_evidence \
+        "$TMPDIR/codex-evidence-generic-exit.jsonl" 143 2>/dev/null
+) || _codex_generic_ec=$?
+assert_eq "codex generic exit returns successful empty evidence" "0:" \
+    "${_codex_generic_ec}:${CODEX_GENERIC_EVIDENCE}"
+
+cat > "$TMPDIR/codex-evidence-local-error.jsonl" <<'EOF'
+{"type":"thread.started","thread_id":"thread-local-error"}
+EOF
+cat > "$TMPDIR/codex-evidence-local-error.jsonl.err" <<'EOF'
+Error: failed to load local configuration
+EOF
+CODEX_LOCAL_EVIDENCE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-local-error.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex local stderr errors are not provider evidence" "" \
+    "$CODEX_LOCAL_EVIDENCE"
+
+# A valid message exactly at the 16 KiB boundary is retained. Malformed JSONL,
+# control-bearing identifiers, and identifiers over 200 characters are not.
+_boundary_message=$(jq -nr '"m" * 16384')
+_overlong_identifier=$(jq -nr '"i" * 201')
+printf '%s\n' '{"type":"item.completed","broken":' \
+    > "$TMPDIR/codex-evidence-bounds.jsonl"
+jq -cn \
+    --arg message "$_boundary_message" \
+    --arg control_id $'req-control-\001' \
+    --arg overlong "$_overlong_identifier" \
+    '{
+        type: "turn.failed",
+        error: {
+            message: $message,
+            request_id: $control_id,
+            trace_id: $overlong
+        }
+    }' >> "$TMPDIR/codex-evidence-bounds.jsonl"
+CBOUNDS_EVIDENCE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-bounds.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence rejects malformed and overlong identifiers" "true" \
+    "$(jq -r '
+        (.message | length) == 16384
+        and .message == ("m" * 16384)
+        and .identifiers == []
+    ' <<< "$CBOUNDS_EVIDENCE" 2>/dev/null || echo false)"
+
+# Non-scalar message fields are untrusted subtrees, not text. They must never
+# be stringified into evidence where prompt/tool/reasoning content could leak.
+cat > "$TMPDIR/codex-evidence-object-message.jsonl" <<'EOF'
+{"type":"turn.failed","error":{"message":{"prompt":"PROHIBITED_PROMPT","assistant":"PROHIBITED_ASSISTANT","tool_call":{"command":"PROHIBITED_TOOL"},"reasoning":["PROHIBITED_REASONING"]},"code":"bad_request"}}
+EOF
+COBJECT_MESSAGE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-object-message.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence never stringifies message subtrees" "true" \
+    "$(jq -r --arg raw "$COBJECT_MESSAGE" '
+        .message == "provider error"
+        and (($raw | contains("PROHIBITED_PROMPT")) | not)
+        and (($raw | contains("PROHIBITED_ASSISTANT")) | not)
+        and (($raw | contains("PROHIBITED_TOOL")) | not)
+        and (($raw | contains("PROHIBITED_REASONING")) | not)
+    ' <<< "$COBJECT_MESSAGE" 2>/dev/null || echo false)"
+
+# Provider session IDs share the same credential boundary as identifiers:
+# exact mounted credentials and recognizable token/JWT forms are dropped.
+cat > "$TMPDIR/codex-evidence-secret-sessions.jsonl" <<'EOF'
+{"type":"thread.started","thread_id":"thread-public"}
+{"type":"thread.started","thread_id":"fake-access-token-Task1"}
+{"type":"thread.started","thread_id":"sk-proj-session-secret-Task1"}
+{"type":"thread.started","thread_id":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.signature123"}
+{"type":"thread.started","thread_id":"id with spaces"}
+{"type":"thread.started","thread_id":"-leading-punctuation"}
+{"type":"turn.failed","error":{"message":"provider failed"}}
+EOF
+CSECRET_SESSIONS=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-secret-sessions.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence masks credential-like provider sessions" \
+    '["thread-public"]' \
+    "$(jq -c '.provider_session_ids' <<< "$CSECRET_SESSIONS" 2>/dev/null || true)"
+_too_many_sessions=$(jq -nc '[range(65) | "session-\(.)"]')
+if _provider_project_sessions "$_too_many_sessions" >/dev/null 2>&1; then
+    _too_many_sessions_status=zero
+else
+    _too_many_sessions_status=nonzero
+fi
+assert_eq "provider session projection rejects more than 64 IDs" \
+    "nonzero" "$_too_many_sessions_status"
+
+# Structured status/code metadata accepts only bounded scalar values. Objects,
+# arrays, overlong values, and credentials are omitted rather than copied.
+_overlong_provider_code=$(jq -nr '"c" * 201')
+jq -cn --arg secret "fake-id-token-Task1" --arg long "$_overlong_provider_code" '
+    {
+      type: "turn.failed",
+      error: {
+        message: "provider failed",
+        status: {raw_status: 429, prompt: "PROHIBITED_STATUS_SUBTREE"},
+        code: $secret
+      },
+      provider_code: $long
+    }
+' > "$TMPDIR/codex-evidence-metadata-bounds.jsonl"
+CMETADATA_BOUNDS=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-metadata-bounds.jsonl" 1 \
+    2>/dev/null || true)
+assert_eq "codex failure evidence bounds status and provider code" "true" \
+    "$(jq -r --arg raw "$CMETADATA_BOUNDS" '
+        .http_status == null
+        and .provider_code == null
+        and (($raw | contains("fake-id-token-Task1")) | not)
+        and (($raw | contains("PROHIBITED_STATUS_SUBTREE")) | not)
+    ' <<< "$CMETADATA_BOUNDS" 2>/dev/null || echo false)"
+
+# Fake evidence is subject to the same projection contract and malformed input
+# is an explicit error, never a silently empty success.
+cat > "$TMPDIR/fake-provider-evidence-valid.jsonl" <<'EOF'
+{"schema":"swarm-core.provider-failure/v1","source":"turn.failed","message":"bounded failure","http_status":429,"provider_code":"rate_limit","provider_session_ids":["fake-session"],"identifiers":[],"raw_event":{"prompt":"PROHIBITED_FAKE_RAW"},"unexpected":"PROHIBITED_FAKE_EXTRA"}
+EOF
+source "$DRIVERS_DIR/fake.sh"
+CFAKE_VALID=$(SWARM_FAKE_PROVIDER_FAILURE_FILE="$TMPDIR/fake-provider-evidence-valid.jsonl" \
+    agent_failure_evidence ignored.log 1 2>/dev/null || true)
+
+_fake_missing_ec=0
+CFAKE_MISSING=$(
+    unset SWARM_FAKE_PROVIDER_FAILURE_FILE
+    agent_failure_evidence ignored.log 1 2>/dev/null
+) || _fake_missing_ec=$?
+assert_eq "fake missing fixture returns successful empty evidence" "0:" \
+    "${_fake_missing_ec}:${CFAKE_MISSING}"
+printf '%s\n' '{"schema":"swarm-core.provider-failure/v1","source":' \
+    > "$TMPDIR/fake-provider-evidence-malformed.jsonl"
+_fake_malformed_ec=0
+SWARM_FAKE_PROVIDER_FAILURE_FILE="$TMPDIR/fake-provider-evidence-malformed.jsonl" \
+    agent_failure_evidence ignored.log 1 >/dev/null 2>&1 || _fake_malformed_ec=$?
+assert_eq "fake failure evidence projects fields and rejects malformed input" "true" \
+    "$(jq -nr --argjson row "${CFAKE_VALID:-null}" --arg ec "$_fake_malformed_ec" '
+        ($row | keys | sort) == ([
+          "http_status", "identifiers", "message", "provider_code",
+          "provider_session_ids", "schema", "source"
+        ] | sort)
+        and (($row | tostring | contains("PROHIBITED_FAKE_RAW")) | not)
+        and (($row | tostring | contains("PROHIBITED_FAKE_EXTRA")) | not)
+        and ($ec != "0")
+    ' 2>/dev/null || echo false)"
+cat > "$TMPDIR/probe-session-auth.json" <<'EOF'
+{"access_token":"thread-secret"}
+EOF
+CPROBE_SESSIONS=$(_provider_project_sessions \
+    '["thread-safe","thread-secret","sk-proj-abcdefghijk","thread-safe"]' \
+    "$TMPDIR/probe-session-auth.json")
+assert_eq "provider session projection masks secrets and token shapes" \
+    '["thread-safe"]' "$CPROBE_SESSIONS"
+
+source "$DRIVERS_DIR/codex-cli.sh"
+
+# The 16 KiB limit is bytes, not Unicode code points. A multibyte message must
+# remain valid UTF-8 while its encoded byte count stays within the boundary.
+_multibyte_message=$(jq -nr '"é" * 9000')
+jq -cn --arg message "$_multibyte_message" \
+    '{type:"turn.failed", error:{message:$message}}' \
+    > "$TMPDIR/codex-evidence-multibyte.jsonl"
+CMULTIBYTE=$(HOME="$_codex_evidence_home" \
+    agent_failure_evidence "$TMPDIR/codex-evidence-multibyte.jsonl" 1 \
+    2>/dev/null || true)
+_multibyte_output=$(jq -r '.message' <<< "$CMULTIBYTE" 2>/dev/null || true)
+_multibyte_bytes=$(LC_ALL=C printf '%s' "$_multibyte_output" | wc -c | tr -d ' ')
+assert_eq "codex failure evidence bounds multibyte messages by UTF-8 bytes" "true" \
+    "$([ "$_multibyte_bytes" -le 16384 ] \
+        && jq -e '.message | type == "string"' <<< "$CMULTIBYTE" >/dev/null 2>&1 \
+        && echo true || echo false)"
+
+# ============================================================
+echo ""
 echo "=== 34. Codex driver — agent_is_retriable ==="
 
 cat > "$TMPDIR/codex-429.jsonl" <<'EOF'
@@ -1197,49 +1504,59 @@ assert_eq "codex auth not retriable" "" "$RETRY_OUT"
 echo ""
 echo "=== 35. Codex driver — agent_docker_env ==="
 
-CDX_ENV=$(CODEX_DAYBREAK=0 agent_docker_env "high")
-assert_contains "codex docker_env effort flag" "CODEX_EFFORT=high" "$CDX_ENV"
-assert_contains "codex docker_env disables daybreak by default" \
-    "CODEX_DAYBREAK=0" "$CDX_ENV"
+CDX_ENV=$(agent_docker_env "high" "")
+assert_eq "codex docker_env effort and empty access" \
+    $'-e\nCODEX_EFFORT=high\n-e\nSWARM_ACCESS_PROGRAM=' "$CDX_ENV"
 
-CDX_ENV=$(CODEX_DAYBREAK=0 agent_docker_env "low")
-assert_contains "codex docker_env effort low" "CODEX_EFFORT=low" "$CDX_ENV"
+CDX_ENV=$(agent_docker_env "low" "")
+assert_eq "codex docker_env low effort and empty access" \
+    $'-e\nCODEX_EFFORT=low\n-e\nSWARM_ACCESS_PROGRAM=' "$CDX_ENV"
 
-CDX_ENV=$(CODEX_DAYBREAK=0 agent_docker_env "")
-assert_eq "codex docker_env empty effort" $'-e\nCODEX_DAYBREAK=0' "$CDX_ENV"
+CDX_ENV=$(agent_docker_env "" "")
+assert_eq "codex docker_env clears access program" \
+    $'-e\nSWARM_ACCESS_PROGRAM=' "$CDX_ENV"
 
-assert_eq "codex daybreak args disabled when unset" "" \
-    "$(CODEX_DAYBREAK="" agent_codex_daybreak_args)"
-assert_eq "codex daybreak args disabled for zero" "" \
-    "$(CODEX_DAYBREAK=0 agent_codex_daybreak_args)"
-assert_eq "codex daybreak args disabled for false" "" \
-    "$(CODEX_DAYBREAK=false agent_codex_daybreak_args)"
-assert_eq "codex daybreak args enabled explicitly" $'-c\ndaybreak=true' \
-    "$(CODEX_DAYBREAK=1 agent_codex_daybreak_args)"
+assert_eq "codex access args absent when unset" "" \
+    "$(agent_codex_daybreak_args "")"
+assert_eq "codex access args explicit" \
+    $'--cyber-access-program\ndaybreak_blue' \
+    "$(agent_codex_daybreak_args daybreak_blue)"
+
+rc=0
+agent_codex_daybreak_args unknown >/dev/null 2>&1 || rc=$?
+assert_eq "codex access args reject unknown values" "1" "$rc"
 
 CDX_RUN=$(
     _run_reaped() { printf '%s\n' "$@"; }
-    CODEX_DAYBREAK=1 agent_run "gpt-daybreak-blue-latest" "prompt" "/tmp/log"
+    SWARM_ACCESS_PROGRAM=daybreak_blue \
+        agent_run "gpt-daybreak-blue-latest" "prompt" "/tmp/log"
 )
-assert_contains "codex run enables daybreak" "daybreak=true" "$CDX_RUN"
+assert_contains "codex run forwards explicit access program" \
+    "--cyber-access-program" "$CDX_RUN"
+assert_contains "codex run forwards explicit access value" \
+    "daybreak_blue" "$CDX_RUN"
 
 CDX_INTERACTIVE=$(
     codex() { printf '%s\n' "$@"; }
-    CODEX_DAYBREAK=1 agent_interactive_run "gpt-daybreak-blue-latest" ""
+    SWARM_ACCESS_PROGRAM=daybreak_blue \
+        agent_interactive_run "gpt-daybreak-blue-latest" ""
 )
-assert_contains "codex interactive enables daybreak" "daybreak=true" "$CDX_INTERACTIVE"
+assert_contains "codex interactive forwards explicit access flag" \
+    "--cyber-access-program" "$CDX_INTERACTIVE"
+assert_contains "codex interactive forwards explicit access value" \
+    "daybreak_blue" "$CDX_INTERACTIVE"
 
-CDX_ENV=$(CODEX_DAYBREAK=1 agent_docker_env "high")
-assert_eq "codex docker_env forwards effort and daybreak" \
-    $'-e\nCODEX_EFFORT=high\n-e\nCODEX_DAYBREAK=1' "$CDX_ENV"
+CDX_ENV=$(agent_docker_env "high" "daybreak_blue")
+assert_eq "codex docker_env forwards effort and access program" \
+    $'-e\nCODEX_EFFORT=high\n-e\nSWARM_ACCESS_PROGRAM=daybreak_blue' "$CDX_ENV"
 
-CDX_ENV=$(CODEX_DAYBREAK=1 agent_docker_env "")
-assert_eq "codex docker_env forwards daybreak without effort" \
-    $'-e\nCODEX_DAYBREAK=1' "$CDX_ENV"
+CDX_ENV=$(agent_docker_env "" "daybreak_blue")
+assert_eq "codex docker_env forwards access without effort" \
+    $'-e\nSWARM_ACCESS_PROGRAM=daybreak_blue' "$CDX_ENV"
 
-CDX_ENV=$(CODEX_DAYBREAK=0 agent_docker_env "high")
-assert_eq "codex docker_env explicitly disables daybreak" \
-    $'-e\nCODEX_EFFORT=high\n-e\nCODEX_DAYBREAK=0' "$CDX_ENV"
+rc=0
+agent_docker_env "high" unknown >/dev/null 2>&1 || rc=$?
+assert_eq "codex docker_env rejects unknown access program" "1" "$rc"
 
 # ============================================================
 echo ""

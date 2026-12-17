@@ -1,0 +1,286 @@
+#!/bin/bash
+set -uo pipefail
+
+SWARM_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+
+probe_fail() {
+    local status="$1" reason="$2" message
+    shift 2
+    message="$*"
+    message="${message//$'\n'/ }"
+    message="${message//$'\r'/ }"
+    printf 'swarm-core: %s: %s\n' "$reason" "$message" >&2
+    exit "$status"
+}
+
+probe_driver_set() {
+    jq -r '[.[].driver] | unique | sort | join(",")' "$1"
+}
+
+probe_image_id_valid() {
+    local image_id="${1:-}" digest
+    digest="${image_id#sha256:}"
+    [ "$image_id" = "sha256:${digest}" ] \
+        && [ "${#digest}" -eq 64 ] \
+        && [ -z "${digest//[0-9a-f]/}" ]
+}
+
+# shellcheck source=lib/project.sh
+source "$SWARM_DIR/lib/project.sh" 2>/dev/null \
+    || probe_fail 1 engine-unreadable "cannot read lib/project.sh"
+
+if [ "$#" -ne 2 ] || [ "${1:-}" != "--profiles" ] \
+        || [ -z "${2:-}" ]; then
+    probe_fail 2 usage "probe requires --profiles FILE"
+fi
+PROFILES_FILE="$2"
+command -v jq >/dev/null 2>&1 \
+    || probe_fail 1 missing-tool "jq is not installed"
+command -v docker >/dev/null 2>&1 \
+    || probe_fail 1 missing-tool "docker is not installed"
+[ -f "$PROFILES_FILE" ] \
+    || probe_fail 1 invalid-profiles "cannot read ${PROFILES_FILE}"
+
+PROBE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/swarm-probe-control.XXXXXX") \
+    || probe_fail 1 internal "cannot create private probe scratch"
+trap 'rm -rf "$PROBE_TMP"' EXIT HUP INT TERM
+NORMALIZED="$PROBE_TMP/profiles.json"
+
+# Keep the interface deliberately narrow. Every string is printable and
+# bounded before a driver is sourced or Docker is called.
+if ! jq -ce '
+  def bounded($n):
+    type == "string" and length > 0 and length <= $n
+    and (test("[[:cntrl:]]") | not);
+  def allowed_keys:
+    (keys - ["access_program", "auth", "driver", "effort", "model",
+             "probe"])
+    | length == 0;
+  select(type == "array" and length > 0 and length <= 64)
+  | select(all(.[];
+      type == "object" and allowed_keys
+      and has("driver") and (.driver | bounded(64))
+      and (.driver | test("\\A[A-Za-z0-9][A-Za-z0-9._-]*\\z"))
+      and has("model") and (.model | bounded(256))
+      and has("auth") and (.auth | bounded(64))
+      and ((has("effort") | not) or (.effort | bounded(64)))
+      and ((has("access_program") | not)
+           or (.access_program | bounded(64)))
+      and ((has("probe") | not) or (.probe | type == "boolean"))
+      and (if has("access_program")
+           then .driver == "codex-cli"
+                and .access_program == "daybreak_blue"
+           else true end)))
+  | map({driver, model, effort: (.effort // null), auth,
+         access_program: (.access_program // null),
+         probe: (if has("probe") then .probe else true end)})
+  | reduce .[] as $profile
+      ([]; if index($profile) == null then . + [$profile] else . end)
+' "$PROFILES_FILE" > "$NORMALIZED" 2>/dev/null; then
+    probe_fail 1 invalid-profiles \
+        "profiles must be a nonempty bounded probe profile array"
+fi
+
+DRIVERS=$(probe_driver_set "$NORMALIZED") \
+    || probe_fail 1 invalid-profiles "cannot derive profile driver set"
+IFS=',' read -r -a _probe_drivers <<< "$DRIVERS"
+for driver in "${_probe_drivers[@]}"; do
+    [ -n "$driver" ] || continue
+    [ -f "$SWARM_DIR/lib/drivers/${driver}.sh" ] \
+        || probe_fail 1 invalid-profiles "unknown driver: ${driver}"
+done
+[ -n "$DRIVERS" ] \
+    || probe_fail 1 invalid-profiles "profiles contain no drivers"
+swarm_docker_pin \
+    || probe_fail 1 docker-unavailable "cannot read the current Docker context"
+
+root=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+project=$(swarm_project_resolve "$root" 2>/dev/null) \
+    || probe_fail 1 invalid-project "invalid SWARM_PROJECT"
+IMAGE_ID=""
+requested="${SWARM_IMAGE_ID:-}"
+if [ -n "$requested" ]; then
+    probe_image_id_valid "$requested" \
+        || probe_fail 1 image-mismatch \
+            "SWARM_IMAGE_ID is not a full immutable sha256 image ID"
+    IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$requested" \
+        2> "$PROBE_TMP/inspect.err") \
+        || probe_fail 1 image-unavailable \
+            "exact image ${requested} is not available locally"
+    [ "$IMAGE_ID" = "$requested" ] \
+        || probe_fail 1 image-mismatch \
+            "exact image ${requested} resolved to ${IMAGE_ID}"
+    embedded=$(docker image inspect -f \
+        '{{ index .Config.Labels "swarm-core.drivers" }}' "$requested" \
+        2> "$PROBE_TMP/label.err") \
+        || probe_fail 1 image-unavailable \
+            "cannot read the driver set of ${requested}"
+    [ "$embedded" = "$DRIVERS" ] \
+        || probe_fail 1 image-mismatch \
+            "exact image ${requested} has driver set '${embedded}'," \
+            "expected '${DRIVERS}'"
+else
+    IID_FILE="$PROBE_TMP/image.id"
+    if ! docker build --iidfile "$IID_FILE" \
+            --build-arg "SWARM_AGENTS=${DRIVERS}" \
+            -f "$SWARM_DIR/Dockerfile" "$SWARM_DIR" \
+            > "$PROBE_TMP/build.out" 2> "$PROBE_TMP/build.err"; then
+        probe_fail 1 image-build "cannot build the probe image"
+    fi
+    [ -f "$IID_FILE" ] && [ "$(wc -c < "$IID_FILE")" -le 80 ] \
+        || probe_fail 1 image-build \
+            "probe build returned a malformed immutable image id"
+    IMAGE_ID=$(cat "$IID_FILE") \
+        || probe_fail 1 image-build \
+            "probe build returned no immutable image id"
+    probe_image_id_valid "$IMAGE_ID" \
+        || probe_fail 1 image-build \
+            "probe build returned a malformed immutable image id"
+    actual=$(docker image inspect -f '{{.Id}}' "$IMAGE_ID" \
+        2> "$PROBE_TMP/inspect.err") \
+        || probe_fail 1 image-build \
+            "cannot inspect the built immutable image"
+    [ "$actual" = "$IMAGE_ID" ] \
+        || probe_fail 1 image-build \
+            "built image id ${IMAGE_ID} resolved to ${actual}"
+    embedded=$(docker image inspect -f \
+        '{{ index .Config.Labels "swarm-core.drivers" }}' "$IMAGE_ID" \
+        2> "$PROBE_TMP/label.err") \
+        || probe_fail 1 image-build \
+            "cannot read the built image driver set"
+    [ "$embedded" = "$DRIVERS" ] \
+        || probe_fail 1 image-build \
+            "built image has driver set '${embedded}', expected '${DRIVERS}'"
+fi
+
+RESULT_ROWS="$PROBE_TMP/results.jsonl"
+: > "$RESULT_ROWS"
+index=0
+while IFS= read -r profile; do
+    index=$((index + 1))
+    driver=$(jq -r '.driver' <<< "$profile") || exit 1
+    model=$(jq -r '.model' <<< "$profile") || exit 1
+    auth=$(jq -r '.auth' <<< "$profile") || exit 1
+    effort=$(jq -r '.effort // ""' <<< "$profile") || exit 1
+    access_program=$(jq -r '.access_program // ""' <<< "$profile") \
+        || exit 1
+    run_probe=$(jq -r '.probe' <<< "$profile") || exit 1
+
+    if [ "$run_probe" != true ]; then
+        jq -cn --argjson profile "$profile" '
+          {result: "not_probed", driver: $profile.driver,
+           model: $profile.model, effort: $profile.effort,
+           access_program: $profile.access_program,
+           cli_version: "not-probed", provider_session_ids: [],
+           failure: null}
+        ' >> "$RESULT_ROWS" || exit 1
+        continue
+    fi
+
+
+    # shellcheck source=/dev/null
+    source "$SWARM_DIR/lib/drivers/${driver}.sh"
+    auth_lines=$(agent_docker_auth "" "" "$auth" "" 2> \
+        "$PROBE_TMP/auth-${index}.err") \
+        || probe_fail 1 invalid-profiles \
+            "driver ${driver} rejected probe authentication"
+    env_lines=$(agent_docker_env "$effort" "$access_program" 2> \
+        "$PROBE_TMP/env-${index}.err") \
+        || probe_fail 1 invalid-profiles \
+            "driver ${driver} rejected the probe profile"
+    RUN_ARGS=()
+    while IFS= read -r arg; do
+        [ -n "$arg" ] && RUN_ARGS+=("$arg")
+    done <<< "$auth_lines"
+    while IFS= read -r arg; do
+        [ -n "$arg" ] && RUN_ARGS+=("$arg")
+    done <<< "$env_lines"
+
+    if [ "$driver" = fake ] \
+            && [ -n "${SWARM_FAKE_PROVIDER_FAILURE_FILE:-}" ]; then
+        failure_file="$SWARM_FAKE_PROVIDER_FAILURE_FILE"
+        [ -f "$failure_file" ] \
+            || probe_fail 1 invalid-profiles \
+                "fake provider failure file is not readable"
+        failure_target=/tmp/swarm-fake-provider-failure.jsonl
+        failure_mount="type=bind,source=${failure_file}"
+        failure_mount+=",target=${failure_target},readonly"
+        RUN_ARGS+=(--mount "$failure_mount")
+        RUN_ARGS+=(-e \
+            "SWARM_FAKE_PROVIDER_FAILURE_FILE=${failure_target}")
+    fi
+
+    raw="$PROBE_TMP/result-${index}.json"
+    if ! docker run --rm --pull never \
+            "${RUN_ARGS[@]+"${RUN_ARGS[@]}"}" \
+            -e "SWARM_DRIVER=${driver}" -e "SWARM_MODEL=${model}" \
+            --entrypoint /probe.sh "$IMAGE_ID" \
+            > "$raw" 2> "$PROBE_TMP/run-${index}.err"; then
+        probe_fail 1 probe-failed \
+            "profile ${index} probe could not be projected"
+    fi
+
+    if ! jq -ce --argjson profile "$profile" '
+      def safe($n):
+        type == "string" and length > 0 and length <= $n
+        and (test("[[:cntrl:]]") | not);
+      def session: safe(200)
+        and test("\\A[A-Za-z0-9][A-Za-z0-9._:-]*\\z");
+      def identifier:
+        type == "object"
+        and (.key | safe(200)) and (.path | safe(200))
+        and (.source | safe(50))
+        and (if has("omitted")
+             then (keys | sort)
+                    == (["key", "omitted", "path", "source"] | sort)
+                  and .omitted == "credential_like"
+             else (keys | sort)
+                    == (["key", "path", "source", "value"] | sort)
+                  and (.value | safe(200))
+             end);
+      def evidence:
+        type == "object"
+        and (keys | sort) == (["http_status", "identifiers", "message",
+             "provider_code", "provider_session_ids", "schema", "source"]
+             | sort)
+        and .schema == "swarm-core.provider-failure/v1"
+        and (.source == "turn.failed" or .source == "error"
+             or .source == "provider_error" or .source == "stderr"
+             or .source == "provider_retry_exhaustion")
+        and (.message | safe(16384))
+        and (.http_status == null
+             or (.http_status | type == "number"
+                 and . == floor and . >= 100 and . <= 599))
+        and (.provider_code == null or (.provider_code | safe(200)))
+        and (.provider_session_ids | type == "array" and length <= 64
+             and all(.[]; session))
+        and (.identifiers | type == "array" and length <= 128
+             and all(.[]; identifier));
+      select(type == "object"
+        and (keys | sort) == (["cli_version", "failure",
+             "provider_session_ids", "result"] | sort)
+        and (.result == "success" or .result == "failure")
+        and (.cli_version | safe(200))
+        and (.provider_session_ids | type == "array" and length <= 64
+             and all(.[]; session))
+        and ((.result == "success" and .failure == null)
+          or (.result == "failure" and (.failure | evidence)
+              and .provider_session_ids
+                  == .failure.provider_session_ids)))
+      | {result, driver: $profile.driver, model: $profile.model,
+         effort: $profile.effort,
+         access_program: $profile.access_program,
+         cli_version, provider_session_ids, failure}
+    ' "$raw" >> "$RESULT_ROWS" 2>/dev/null; then
+        probe_fail 1 probe-malformed \
+            "profile ${index} returned a malformed result"
+    fi
+done < <(jq -c '.[]' "$NORMALIZED")
+
+DOCUMENT="$PROBE_TMP/document.json"
+if ! jq -sc --arg image_id "$IMAGE_ID" '
+        {schema: "swarm-core.probe/v1", image_id: $image_id, results: .}
+    ' "$RESULT_ROWS" > "$DOCUMENT" 2>/dev/null; then
+    probe_fail 1 internal "cannot assemble the probe result"
+fi
+cat "$DOCUMENT" || probe_fail 1 internal "cannot write the probe result"

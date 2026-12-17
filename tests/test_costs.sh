@@ -30,15 +30,16 @@ assert_eq() {
 aggregate_stats() {
     local tsv_file="$1"
     if [ ! -s "$tsv_file" ]; then
-        echo "0 0 0 0 0 0 0"
+        echo "0 0 0 0 0 0 0 0"
         return
     fi
     awk -F'\t' '{
         cost += $2; tok_in += $3; tok_out += $4;
-        cache += $5; dur += $7; turns += $9; sessions++
+        cache += $5; dur += $7; turns += $9;
+        cut_short += ($10 == 1); sessions++
     } END {
-        printf "%s %d %d %d %d %d %d\n",
-            cost, tok_in, tok_out, cache, dur, turns, sessions
+        printf "%s %d %d %d %d %d %d %d\n",
+            cost, tok_in, tok_out, cache, dur, turns, sessions, cut_short
     }' "$tsv_file"
 }
 
@@ -61,7 +62,7 @@ printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
     > "$TMPDIR/single.tsv"
 
 STATS=$(aggregate_stats "$TMPDIR/single.tsv")
-read -r cost tok_in tok_out cache dur turns sessions <<< "$STATS"
+read -r cost tok_in tok_out cache dur turns sessions cut_short <<< "$STATS"
 
 assert_eq "cost"     "0.1292" "$cost"
 assert_eq "tok_in"   "800"    "$tok_in"
@@ -70,6 +71,7 @@ assert_eq "cache"    "117000" "$cache"
 assert_eq "dur"      "19000"  "$dur"
 assert_eq "turns"    "6"      "$turns"
 assert_eq "sessions" "1"      "$sessions"
+assert_eq "old nine-column row defaults cut_short to zero" "0" "$cut_short"
 
 # ============================================================
 echo ""
@@ -77,12 +79,12 @@ echo "=== 2. Multi-session TSV aggregation ==="
 
 cat > "$TMPDIR/multi.tsv" <<'EOF'
 1700000000	0.1292	800	644	117000	5000	19000	15000	6
-1700000100	0.0500	400	300	50000	2000	10000	8000	3
-1700000200	0.2000	1200	900	200000	8000	30000	25000	10
+1700000100	0.0500	400	300	50000	2000	10000	8000	3	1
+1700000200	0.2000	1200	900	200000	8000	30000	25000	10	0
 EOF
 
 STATS=$(aggregate_stats "$TMPDIR/multi.tsv")
-read -r cost tok_in tok_out cache dur turns sessions <<< "$STATS"
+read -r cost tok_in tok_out cache dur turns sessions cut_short <<< "$STATS"
 
 assert_eq "total cost"     "0.3792"  "$cost"
 assert_eq "total tok_in"   "2400"    "$tok_in"
@@ -91,6 +93,7 @@ assert_eq "total cache"    "367000"  "$cache"
 assert_eq "total dur"      "59000"   "$dur"
 assert_eq "total turns"    "19"      "$turns"
 assert_eq "total sessions" "3"       "$sessions"
+assert_eq "mixed old/new rows sum cut-short sessions" "1" "$cut_short"
 
 # ============================================================
 echo ""
@@ -98,10 +101,11 @@ echo "=== 3. Empty TSV ==="
 
 : > "$TMPDIR/empty.tsv"
 STATS=$(aggregate_stats "$TMPDIR/empty.tsv")
-read -r cost tok_in tok_out cache dur turns sessions <<< "$STATS"
+read -r cost tok_in tok_out cache dur turns sessions cut_short <<< "$STATS"
 
 assert_eq "empty cost"     "0" "$cost"
 assert_eq "empty sessions" "0" "$sessions"
+assert_eq "empty cut_short" "0" "$cut_short"
 
 # ============================================================
 echo ""
@@ -244,7 +248,9 @@ case "\$1" in
         esac ;;
     cp)
         printf '%s\n' "\$3" >> "$_cp_log"
-        printf '1\t0.5\t100\t200\t10\tx\t3000\tx\t4\n' > "\$3" ;;
+        printf '1\t0.5\t100\t200\t10\t0\t3000\t0\t4\n' > "\$3"
+        printf '2\t0.25\t40\t20\t5\t0\t1000\t0\t1\t1\n' >> "\$3"
+        printf '3\t0.10\t10\t5\t0\t0\t500\t0\t1\t0\n' >> "\$3" ;;
 esac
 EOF
 chmod +x "$_fake_bin/docker"
@@ -256,8 +262,18 @@ _costs_out=$(cd "$_costs_repo" \
         bash "$_costs_sh" --json 2>/dev/null || true)
 _cp_dest=$(head -1 "$_cp_log" 2>/dev/null || true)
 
-assert_eq "stats are read through docker cp" "0.5" \
+assert_eq "stats are read through docker cp" "0.85" \
     "$(printf '%s' "$_costs_out" | jq -r '.agents[0].cost_usd' 2>/dev/null)"
+assert_eq "JSON exposes per-agent cut-short sessions" "1" \
+    "$(printf '%s' "$_costs_out" | jq -r '.agents[0].cut_short_sessions // "missing"' 2>/dev/null)"
+assert_eq "JSON exposes total cut-short sessions" "1" \
+    "$(printf '%s' "$_costs_out" | jq -r '.total.cut_short_sessions // "missing"' 2>/dev/null)"
+_costs_human=$(cd "$_costs_repo" \
+    && PATH="$_fake_bin:$PATH" SWARM_RUNTIME_DIR="$TMPDIR/no-runtime" \
+        bash "$_costs_sh" 2>/dev/null || true)
+assert_eq "human output reports cut-short sessions" "1" \
+    "$(printf '%s\n' "$_costs_human" \
+        | grep -cE '1 cut[- ]short session' || true)"
 assert_eq "copy target is not a fixed /tmp name" "false" \
     "$([[ "$_cp_dest" == /tmp/.swarm-* ]] && echo true || echo false)"
 assert_eq "copy target is gone after the run" "false" \

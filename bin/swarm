@@ -122,6 +122,7 @@ BARE_REPO="${RUNTIME_DIR}/upstream.git"
 MIRROR_DIR="${RUNTIME_DIR}/mirrors"
 STATE_FILE="${RUNTIME_DIR}/state.json"
 IMAGE_NAME="${PROJECT}-agent"
+IMAGE_REF="$IMAGE_NAME"
 
 # Every command acts on this project's containers or runtime directory,
 # so none runs when the directory belongs to another checkout.
@@ -151,45 +152,87 @@ expand_env_ref() {
     fi
 }
 
-# Compute the comma-separated SWARM_AGENTS build-arg from a config:
-# the union of every agent group's driver and, when post_process is
-# present and not null, the post-process driver.
-# Used as a Dockerfile build-arg to gate per-CLI install layers; missing
-# a driver here is what produces "command not found" inside the agent.
+# Compute the canonical comma-separated driver set embedded in an image.
+# Sorting makes equivalent configurations select the same immutable image.
 compute_swarm_agents() {
     local cfg="$1"
-    local default_drv seen=" " out="" drv
-    default_drv=$(jq -r '.driver // "claude-code"' "$cfg")
-    while IFS= read -r drv; do
-        [ -z "$drv" ] && drv="$default_drv"
-        [[ "$seen" == *" $drv "* ]] && continue
-        seen+="$drv "
-        out="${out:+${out},}${drv}"
-    done < <(jq -r '.agents[]? | (.driver // "")' "$cfg")
-    local pp_drv
-    pp_drv=$(jq -r '
-        if .post_process == null then ""
-        else (.post_process.driver // .driver // "claude-code")
-        end' "$cfg")
-    if [ -n "$pp_drv" ] && [[ "$seen" != *" $pp_drv "* ]]; then
-        out="${out:+${out},}${pp_drv}"
-    fi
-    printf '%s' "$out"
+    jq -r '
+      (.driver // "claude-code") as $default
+      | ([.agents[]?
+          | (.driver // "")
+          | if length == 0 then $default else . end]
+         + if .post_process == null then []
+           else [(.post_process.driver // .driver // "claude-code")]
+           end)
+      | unique
+      | sort
+      | join(",")
+    ' "$cfg"
 }
 
-# Build (or rebuild) the agent image with build-args derived from the current
-# config.  Docker's layer cache makes this a no-op when the args and Dockerfile
-# haven't changed; when the driver set or pinned CLI versions change the cache
-# invalidates correctly and the right install layer re-runs.  Called by
-# cmd_start *and* cmd_post_process so a standalone post-process invocation
-# never reuses an image built for a different driver set (which silently
-# produces exit-127 on first session -- see harness's `agent exited with code
-# 127` retry path).
+# Succeed only for Docker's full immutable content-addressed image ID.
+swarm_image_id_valid() {
+    local image_id="${1:-}" digest
+    digest="${image_id#sha256:}"
+    [ "$image_id" = "sha256:${digest}" ] \
+        && [ "${#digest}" -eq 64 ] \
+        && [ -z "${digest//[0-9a-f]/}" ]
+}
+
+# Prepare the complete-driver image. SWARM_IMAGE_ID opts into strict reuse of
+# one immutable local image; there is no tag fallback or rebuild on failure.
 build_image() {
     local swarm_agents cc_version codex_version pi_version
+    local requested actual embedded required remaining
     swarm_agents=$(compute_swarm_agents "$CONFIG_FILE")
-    cc_version=$(jq -r '.claude_code_version // empty' "$CONFIG_FILE" 2>/dev/null || true)
-    codex_version=$(jq -r '.codex_cli_version // empty' "$CONFIG_FILE" 2>/dev/null || true)
+
+    requested="${SWARM_IMAGE_ID:-}"
+    if [ -n "$requested" ] && ! swarm_image_id_valid "$requested"; then
+        echo "ERROR: SWARM_IMAGE_ID must be a full immutable sha256 image ID." \
+            >&2
+        return 1
+    fi
+    if [ -n "$requested" ]; then
+        if ! actual=$(docker image inspect -f '{{.Id}}' "$requested" \
+                2>/dev/null); then
+            echo "ERROR: exact image ${requested} is not available" \
+                 "locally." >&2
+            return 1
+        fi
+        if [ "$actual" != "$requested" ]; then
+            echo "ERROR: exact image ${requested} resolved to ${actual}." >&2
+            return 1
+        fi
+        if ! embedded=$(docker image inspect -f \
+                '{{ index .Config.Labels "swarm-core.drivers" }}' \
+                "$requested" 2>/dev/null); then
+            echo "ERROR: cannot read the driver set of ${requested}." >&2
+            return 1
+        fi
+        remaining="$swarm_agents"
+        while [ -n "$remaining" ]; do
+            required="${remaining%%,*}"
+            case ",${embedded}," in
+                *",${required},"*) ;;
+                *)
+                    echo "ERROR: exact image ${requested} has driver set" \
+                         "'${embedded}', missing required '${required}'." >&2
+                    return 1 ;;
+            esac
+            if [ "$remaining" = "$required" ]; then
+                remaining=""
+            else
+                remaining="${remaining#*,}"
+            fi
+        done
+        IMAGE_REF="$requested"
+        return 0
+    fi
+
+    cc_version=$(jq -r '.claude_code_version // empty' "$CONFIG_FILE" \
+        2>/dev/null || true)
+    codex_version=$(jq -r '.codex_cli_version // empty' "$CONFIG_FILE" \
+        2>/dev/null || true)
     pi_version=$(jq -r '.pi_version // empty' "$CONFIG_FILE" \
         2>/dev/null || true)
     echo "--- Building agent image (agents: ${swarm_agents}) ---"
@@ -211,15 +254,16 @@ build_image() {
 # it costs nothing but a name, and the image it holds is the one that
 # launch would have reused.
 keep_image() {
-    local id
+    local id short_id
     if ! id=$(docker image inspect -f '{{.Id}}' "$IMAGE_NAME"); then
         echo "ERROR: cannot read the id of ${IMAGE_NAME}." >&2
         return 1
     fi
-    id="${id#sha256:}"
-    if ! docker tag "$IMAGE_NAME" "${IMAGE_NAME}-keep:${id:0:12}"; then
+    IMAGE_REF="$id"
+    short_id="${id#sha256:}"
+    if ! docker tag "$IMAGE_NAME" "${IMAGE_NAME}-keep:${short_id:0:12}"; then
         echo "ERROR: cannot tag ${IMAGE_NAME} as" \
-             "${IMAGE_NAME}-keep:${id:0:12}." >&2
+             "${IMAGE_NAME}-keep:${short_id:0:12}." >&2
         return 1
     fi
 }
@@ -351,8 +395,8 @@ write_state_file() {
 }
 
 create_bare_repo() {
-    local label="${1:-bare repo}" base daemon new="${BARE_REPO}.new"
-    local format=""
+    local label="${1:-bare repo}" expected_agents="${2:-}"
+    local base daemon new="${BARE_REPO}.new" format=""
     echo "--- Creating ${label} ---"
     # The engagement starts from the commit the checkout has now.
     base=$(git -C "$REPO_ROOT" rev-parse --verify --quiet 'HEAD^{commit}') \
@@ -387,7 +431,8 @@ create_bare_repo() {
     # from here on leaves an incomplete engagement (target.git or the
     # bare repo missing, at most upstream.git.new and target scratch),
     # which cleanup preserves and removes.
-    begin_engagement "$base" "$daemon" "$format" || {
+    SWARM_EVIDENCE_EXPECTED_NUMBERED="$expected_agents" \
+        begin_engagement "$base" "$daemon" "$format" || {
         echo "ERROR: cannot record the engagement in ${STATE_FILE}." >&2
         exit 1
     }
@@ -453,7 +498,12 @@ prepare_bare_repo() {
 # records the target, its four base fields null without a base;
 # without, it records none.  Returns 1 if either fails.
 begin_engagement() {
-    local base="$1" daemon="$2" format="${3:-}" id token target
+    local base="$1" daemon="$2" format="${3:-}" id token target image_id=""
+    local expected_numbered="${SWARM_EVIDENCE_EXPECTED_NUMBERED:-0}"
+    if type -t swarm_image_id_valid >/dev/null 2>&1 \
+            && swarm_image_id_valid "${IMAGE_REF:-}"; then
+        image_id="$IMAGE_REF"
+    fi
     id=$(swarm_engagement_new) || return 1
     token=$(swarm_random_hex 8) || return 1
     target='del(.target)'
@@ -472,9 +522,17 @@ begin_engagement() {
         "${target} | .engagement_id = \$id | .engagement_started_at = \$at
          | .base_commit = \$base | .docker_daemon = \$daemon
          | .engagement_token = \$token
+         | .provider_evidence = {
+             schema: \"swarm-core.provider-evidence-inventory/v1\",
+             expected_agents: [range(1; \$expected_numbered + 1) | tostring]
+           }
+         | if (\$image_id | length) == 0 then del(.image_id)
+           else .image_id = \$image_id end
          | del(.harvested, .harvest_pending)" \
         --arg id "$id" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --arg base "$base" --arg daemon "$daemon" --arg token "$token" \
+        --arg image_id "$image_id" \
+        --argjson expected_numbered "$expected_numbered" \
         --arg repo "${TARGET_REPO:-}" \
         --arg repo_physical "${SWARM_TARGET_REPO_PHYSICAL:-}" \
         --arg rev "${TARGET_REV:-}" --arg commit "${SWARM_TARGET_COMMIT:-}" \
@@ -951,6 +1009,7 @@ HELP
     local profile_name profile_label safe_profile short_id branch name
     local agent_model agent_base_url agent_api_key agent_effort agent_auth
     local agent_context agent_prompt agent_auth_token agent_tag agent_driver
+    local agent_access_program
 
     profile_name=$(jq -r '.name // empty' "$profile_file")
     profile_label="$profile_name"
@@ -976,6 +1035,7 @@ HELP
     agent_api_key="$(expand_env_ref "$agent_api_key")"
     agent_effort=$(jq -r '.effort // empty' "$profile_file")
     agent_auth=$(jq -r '.auth // empty' "$profile_file")
+    agent_access_program=$(jq -r '.access_program // empty' "$profile_file")
     agent_context=$(jq -r '.context // empty' "$profile_file")
     agent_context="${agent_context:-full}"
     case "$agent_context" in
@@ -1006,6 +1066,8 @@ HELP
     # shellcheck source=lib/drivers/claude-code.sh
     source "$SWARM_DIR/lib/drivers/${agent_driver}.sh"
     agent_model="${agent_model:-$(agent_default_model)}"
+    agent_docker_env "$agent_effort" "$agent_access_program" \
+        >/dev/null || exit 1
 
     local effective_prompt="${agent_prompt:-$SWARM_PROMPT}"
     if [ -n "$effective_prompt" ] && [ ! -f "$REPO_ROOT/$effective_prompt" ]; then
@@ -1031,7 +1093,7 @@ HELP
 
     while IFS= read -r _de; do
         [ -n "$_de" ] && EXTRA_ENV+=("$_de")
-    done < <(agent_docker_env "$agent_effort")
+    done < <(agent_docker_env "$agent_effort" "$agent_access_program")
 
     # Forward Pi settings overrides from the host environment.
     for _pv in PI_HTTP_IDLE_TIMEOUT_MS PI_MAX_RETRIES \
@@ -1103,7 +1165,7 @@ HELP
         -e "SWARM_INTERACTIVE_PROFILE=${profile_label}" \
         -e "SWARM_INTERACTIVE_MODE=${mode}" \
         --entrypoint /interactive.sh \
-        "$IMAGE_NAME"
+        "$IMAGE_REF"
 }
 
 cmd_start() {
@@ -1144,30 +1206,45 @@ cmd_start() {
         fi
     done <<< "$group_prompts"
 
-    # Build per-agent config (profile|model|base_url|api_key|effort|auth|context|prompt|auth_token|tag|driver per line),
-    # profile being the agents[] entry (from 1) the agent comes from.
-    # Uses pipe delimiter because bash IFS=$'\t' collapses consecutive tabs.
+    # Build per-agent config. The final access_program field stays last so
+    # existing profile fields retain their positions.
     swarm_tmp_file AGENTS_CFG agents || exit 1
     jq -r '.tag as $dt | .driver as $dd |
         .agents | to_entries[] | (.key + 1 | tostring) as $p | .value |
         range(.count // 0) as $i |
-        [$p, .model, (.base_url // ""), (.api_key // ""), (.effort // ""), (.auth // ""), (.context // ""), (.prompt // ""), (.auth_token // ""), (.tag // $dt // ""), (.driver // $dd // "")] | join("|")' \
+        [$p, .model, (.base_url // ""), (.api_key // ""),
+         (.effort // ""), (.auth // ""), (.context // ""),
+         (.prompt // ""), (.auth_token // ""), (.tag // $dt // ""),
+         (.driver // $dd // ""), (.access_program // "")]
+        | join("|")' \
         "$CONFIG_FILE" > "$AGENTS_CFG"
 
     # Preflight: validate all referenced drivers and context modes
     # before anything is created, so that a mistake in the swarmfile
     # leaves the runtime directory clean.
     local _bad_drivers="" _checked_drivers=" " _ctx _bad_contexts=""
-    while IFS='|' read -r _ _ _ _ _ _ _ctx _ _ _ _drv; do
+    local _drv _eff _access _access_error
+    while IFS='|' read -r _ _ _ _ _eff _ _ctx _ _ _ _drv _access; do
         case "${_ctx:-full}" in
             full|slim|none) ;;
             *) _bad_contexts+="  - ${_ctx}\n" ;;
         esac
         _drv="${_drv:-${SWARM_DRIVER_DEFAULT}}"
-        [[ "$_checked_drivers" == *" $_drv "* ]] && continue
-        _checked_drivers+="$_drv "
-        if [ ! -f "$SWARM_DIR/lib/drivers/${_drv}.sh" ]; then
-            _bad_drivers+="  - ${_drv}\n"
+        if [[ "$_checked_drivers" != *" $_drv "* ]]; then
+            _checked_drivers+="$_drv "
+            if [ ! -f "$SWARM_DIR/lib/drivers/${_drv}.sh" ]; then
+                _bad_drivers+="  - ${_drv}\n"
+            fi
+        fi
+        if [ -f "$SWARM_DIR/lib/drivers/${_drv}.sh" ]; then
+            # shellcheck source=/dev/null
+            source "$SWARM_DIR/lib/drivers/${_drv}.sh"
+            if ! _access_error=$(agent_docker_env "$_eff" "$_access" \
+                    2>&1 >/dev/null); then
+                printf '%s\n' \
+                    "${_access_error:-ERROR: invalid access_program.}" >&2
+                exit 1
+            fi
         fi
     done < "$AGENTS_CFG"
     if [ -n "$_bad_drivers" ]; then
@@ -1194,7 +1271,7 @@ cmd_start() {
     require_clean_runtime
     mirror_preflight
     build_image
-    create_bare_repo "bare repo"
+    create_bare_repo "bare repo" "$NUM_AGENTS"
 
     # Mirror each submodule so containers can init without network.
     mirror_submodules
@@ -1205,7 +1282,9 @@ cmd_start() {
     mirror_volume_args
 
     AGENT_IDX=0
-    while IFS='|' read -r agent_profile agent_model agent_base_url agent_api_key agent_effort agent_auth agent_context agent_prompt agent_auth_token agent_tag agent_driver; do
+    while IFS='|' read -r agent_profile agent_model agent_base_url \
+            agent_api_key agent_effort agent_auth agent_context agent_prompt \
+            agent_auth_token agent_tag agent_driver agent_access_program; do
         AGENT_IDX=$((AGENT_IDX + 1))
         NAME="${IMAGE_NAME}-${AGENT_IDX}"
         agent_api_key="$(expand_env_ref "$agent_api_key")"
@@ -1236,7 +1315,7 @@ cmd_start() {
         local eff="${agent_effort:-}"
         while IFS= read -r _de; do
             [ -n "$_de" ] && EXTRA_ENV+=("$_de")
-        done < <(agent_docker_env "$eff")
+        done < <(agent_docker_env "$eff" "$agent_access_program")
 
         # Forward Pi settings overrides from the host environment.
         for _pv in PI_HTTP_IDLE_TIMEOUT_MS PI_MAX_RETRIES \
@@ -1291,7 +1370,7 @@ cmd_start() {
             ${price_input:+-e "SWARM_PRICE_INPUT=${price_input}"} \
             ${price_output:+-e "SWARM_PRICE_OUTPUT=${price_output}"} \
             ${price_cached:+-e "SWARM_PRICE_CACHED=${price_cached}"} \
-            "$IMAGE_NAME"
+            "$IMAGE_REF"
     done < "$AGENTS_CFG"
 
     rm -f "$AGENTS_CFG"
@@ -1658,7 +1737,9 @@ cmd_wait() {
 }
 
 cmd_post_process() {
-    local pp_prompt pp_model pp_base_url pp_api_key pp_effort pp_auth pp_auth_token pp_tag pp_driver pp_max_idle pp_setup
+    local pp_prompt pp_model pp_base_url pp_api_key pp_effort pp_auth
+    local pp_auth_token pp_tag pp_driver pp_max_idle pp_setup pp_image_id
+    local pp_access_program
     pp_prompt=$(jq -r '.post_process.prompt // empty' "$CONFIG_FILE")
     pp_max_idle=$(jq -r '.post_process.max_idle // .max_idle // 3' "$CONFIG_FILE")
     pp_model=$(jq -r '.post_process.model // "claude-opus-4-6"' "$CONFIG_FILE")
@@ -1672,6 +1753,8 @@ cmd_post_process() {
     pp_tag=$(jq -r '.post_process.tag // .tag // empty' "$CONFIG_FILE")
     pp_tag="$(expand_env_ref "$pp_tag")"
     pp_driver=$(jq -r '.post_process.driver // .driver // "claude-code"' "$CONFIG_FILE")
+    pp_access_program=$(jq -r '.post_process.access_program // empty' \
+        "$CONFIG_FILE")
 
     # Resolve the post-process setup script.  An explicit
     # post_process.setup wins (a path runs it, false/empty skips it so a
@@ -1694,6 +1777,11 @@ cmd_post_process() {
         echo "Available drivers: $(available_drivers)" >&2
         exit 1
     fi
+
+    # Validate non-secret access-program configuration before any Docker write.
+    # shellcheck source=/dev/null
+    source "$SWARM_DIR/lib/drivers/${pp_driver}.sh"
+    agent_docker_env "$pp_effort" "$pp_access_program" >/dev/null || exit 1
 
     swarm_target_vars_check || exit 1
     docker_args_load
@@ -1754,6 +1842,20 @@ cmd_post_process() {
                      "first: swarm retire --post-process." >&2
                 exit 1 ;;
         esac
+        if jq -e 'has("image_id")' "$STATE_FILE" >/dev/null 2>&1; then
+            pp_image_id=$(jq -er '
+                .image_id
+                | select(type == "string"
+                         and test("^sha256:[0-9a-f]{64}$"))' \
+                "$STATE_FILE" 2>/dev/null) || {
+                echo "ERROR: the engagement records an invalid immutable image id." >&2
+                exit 1
+            }
+            SWARM_IMAGE_ID="$pp_image_id"
+            export SWARM_IMAGE_ID
+        else
+            unset SWARM_IMAGE_ID
+        fi
         build_image
     fi
 
@@ -1775,7 +1877,7 @@ cmd_post_process() {
 
     while IFS= read -r _de; do
         [ -n "$_de" ] && EXTRA_ENV+=("$_de")
-    done < <(agent_docker_env "$pp_effort")
+    done < <(agent_docker_env "$pp_effort" "$pp_access_program")
 
     # Forward Pi settings overrides from the host environment.
     for _pv in PI_HTTP_IDLE_TIMEOUT_MS PI_MAX_RETRIES \
@@ -1830,7 +1932,7 @@ cmd_post_process() {
         ${price_input:+-e "SWARM_PRICE_INPUT=${price_input}"} \
         ${price_output:+-e "SWARM_PRICE_OUTPUT=${price_output}"} \
         ${price_cached:+-e "SWARM_PRICE_CACHED=${price_cached}"} \
-        "$IMAGE_NAME")
+        "$IMAGE_REF")
 
     echo "Post-processing agent launched: ${NAME}"
     echo "Waiting for completion..."

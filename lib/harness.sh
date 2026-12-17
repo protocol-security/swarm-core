@@ -410,14 +410,18 @@ _session_end_push() {
         hlog "dirty worktree before push:"
         printf '%s\n' "$_dirty" | hlog_pipe
 
-        # (a) Stash everything `git stash` can reach -- tracked mods,
-        # tracked deletions, staged changes, untracked files.
-        # Count-before / count-after is the bulletproof way to
-        # detect "nothing was actually stashed" (all of the dirty
-        # state was submodule drift, which stash silently ignores).
+        # Stash session changes so the rebase starts clean. Durable provider
+        # evidence and usage rows stay in the workspace because emergency
+        # shutdown, evidence export, and cost reporting must still see them
+        # after this retained stash.
+        # Count-before / count-after also detects the submodule-only case,
+        # where stash has nothing it can capture.
         _stash_before=$(git stash list 2>/dev/null | wc -l)
         git stash push --include-untracked --quiet \
             -m "swarm-core pre-push $(date -u +%s)" \
+            -- . ':(exclude)agent_logs/provider_failures_*.jsonl' \
+            ':(exclude)agent_logs/provider_failures_*.state' \
+            ':(exclude)agent_logs/stats_agent_*.tsv' \
             2>&1 | hlog_pipe || true
         _stash_after=$(git stash list 2>/dev/null | wc -l)
         if [ "$_stash_after" -gt "$_stash_before" ]; then
@@ -542,6 +546,315 @@ _run_agent_session() {
     return "$rc"
 }
 
+# Atomically expose whether a known provider failure is fully persisted. A
+# pending state makes export fail closed even when the JSONL file is absent.
+harness_set_provider_evidence_state() {
+    local state="$1"
+    local output_file="${_PROVIDER_EVIDENCE_STATE_FILE:-agent_logs/provider_failures_${AGENT_ID}.state}"
+    local output_dir="${output_file%/*}" tmp
+    [ "$state" = clean ] || [ "$state" = pending ] || return 1
+    mkdir -p "$output_dir" || return 1
+    tmp=$(mktemp "${output_dir}/.provider-state-${AGENT_ID}.XXXXXX") \
+        || return 1
+    if ! chmod 600 "$tmp" \
+            || ! printf '%s\n' "$state" > "$tmp" \
+            || { ! sync -f "$tmp" 2>/dev/null && ! sync; } \
+            || ! mv -f "$tmp" "$output_file" \
+            || { ! sync -f "$output_dir" 2>/dev/null && ! sync; }; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+# A setup interrupted before the first provider invocation still has a
+# complete empty evidence stream. Publish that state before setup can block.
+harness_require_clean_provider_evidence_state() {
+    if [ -L "$_PROVIDER_EVIDENCE_STATE_FILE" ]; then
+        hlog_err "provider failure evidence state is unsafe"
+        return 1
+    fi
+    if [ ! -e "$_PROVIDER_EVIDENCE_STATE_FILE" ]; then
+        if ! harness_set_provider_evidence_state clean; then
+            hlog_err "cannot initialize provider failure evidence state"
+            return 1
+        fi
+    elif [ "$(cat "$_PROVIDER_EVIDENCE_STATE_FILE" 2>/dev/null)" != clean ]; then
+        hlog_err "provider failure evidence persistence is pending"
+        return 1
+    fi
+}
+
+# Atomically discard provider failures superseded by an invocation that did not
+# end in a recognized provider failure. The pending marker remains visible
+# until the empty stream is durable.
+harness_clear_provider_failures() {
+    local output_dir="agent_logs"
+    local output_file="${output_dir}/provider_failures_${AGENT_ID}.jsonl"
+    local tmp
+
+    [ -e "$output_file" ] || return 0
+    mkdir -p "$output_dir" || return 1
+    tmp=$(mktemp "${output_dir}/.provider-failures-${AGENT_ID}.XXXXXX") \
+        || return 1
+    if ! chmod 600 "$tmp" \
+            || { ! sync -f "$tmp" 2>/dev/null && ! sync; } \
+            || ! mv -f "$tmp" "$output_file" \
+            || { ! sync -f "$output_dir" 2>/dev/null && ! sync; }; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+
+# Persist one bounded provider terminal-failure record, enriched only with
+# harness-owned session metadata.  Drivers return no record when the CLI exit
+# was generic or successful, so those exits do not create evidence rows.
+harness_append_provider_failure() {
+    local logfile="$1" exit_code="$2" retry_hint="$3" retry_index="$4"
+    local evidence row output_dir output_file tmp existing_key size
+
+    harness_set_provider_evidence_state pending || return 1
+    if ! type -t agent_failure_evidence >/dev/null 2>&1; then
+        harness_clear_provider_failures \
+            && harness_set_provider_evidence_state clean
+        return
+    fi
+    evidence=$(agent_failure_evidence "$logfile" "$exit_code" 2>/dev/null) \
+        || return 1
+    if [ -z "$evidence" ]; then
+        harness_clear_provider_failures \
+            && harness_set_provider_evidence_state clean
+        return
+    fi
+
+    row=$(jq -ce \
+        --arg agent "$AGENT_ID" \
+        --argjson session_sequence "${SESSION_SEQUENCE:-0}" \
+        --argjson retry_index "$retry_index" \
+        --arg observed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg driver "$SWARM_DRIVER" \
+        --arg model "$SWARM_MODEL" \
+        --argjson cli_exit_code "$exit_code" \
+        --arg retry_hint "$retry_hint" '
+        select(type == "object")
+        | select(.schema == "swarm-core.provider-failure/v1")
+        | {
+            schema,
+            source,
+            message,
+            http_status,
+            provider_code,
+            provider_session_ids,
+            identifiers
+        }
+        | . + {
+            agent: $agent,
+            session_sequence: $session_sequence,
+            retry_index: $retry_index,
+            observed_at: $observed_at,
+            driver: $driver,
+            model: $model,
+            cli_exit_code: $cli_exit_code,
+            retry_hint: (if $retry_hint == "server_error" then "transient"
+                elif ($retry_hint == "rate_limited" or $retry_hint == "transient")
+                then $retry_hint
+                else null
+                end)
+        }
+    ' <<< "$evidence" 2>/dev/null) || return 1
+
+    output_dir="agent_logs"
+    output_file="${output_dir}/provider_failures_${AGENT_ID}.jsonl"
+    if [ -f "$output_file" ]; then
+        existing_key=$(jq -sc \
+            --argjson session_sequence "${SESSION_SEQUENCE:-0}" \
+            --argjson retry_index "$retry_index" '
+            any(.[];
+                .session_sequence == $session_sequence
+                and .retry_index == $retry_index)
+        ' "$output_file" 2>/dev/null) || return 1
+        if [ "$existing_key" = "true" ]; then
+            harness_set_provider_evidence_state clean
+            return
+        fi
+    fi
+    mkdir -p "$output_dir" || return 1
+    tmp=$(mktemp "${output_dir}/.provider-failures-${AGENT_ID}.XXXXXX") \
+        || return 1
+    if ! chmod 600 "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [ -f "$output_file" ] && ! cat "$output_file" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! printf '%s\n' "$row" >> "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    size=$(wc -c < "$tmp" 2>/dev/null) || {
+        rm -f "$tmp"
+        return 1
+    }
+    size="${size//[[:space:]]/}"
+    case "$size" in
+        ''|*[!0-9]*) rm -f "$tmp"; return 1 ;;
+    esac
+    if [ "$size" -gt 1048576 ]; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! sync -f "$tmp" 2>/dev/null && ! sync; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! mv -f "$tmp" "$output_file"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    harness_set_provider_evidence_state clean || return 1
+}
+
+_mark_pending_stats_cut_short() {
+    local expected="$1" replacement tmp size
+
+    case "$expected" in
+        *$'\t'1) replacement=$expected ;;
+        *$'\t'0) replacement="${expected%$'\t'0}"$'\t1' ;;
+        *) return 1 ;;
+    esac
+    [ "$(tail -n 1 "$STATS_FILE" 2>/dev/null)" = "$expected" ] \
+        || return 1
+    [ "$replacement" != "$expected" ] || return 0
+
+    tmp=$(mktemp "${STATS_FILE}.cut-short.XXXXXX") || return 1
+    if ! cp -p "$STATS_FILE" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    size=$(wc -c < "$tmp" | tr -d ' ') || {
+        rm -f "$tmp"
+        return 1
+    }
+    if [ "$size" -lt 2 ] \
+            || ! printf '1' | dd of="$tmp" bs=1 seek=$((size - 2)) \
+                conv=notrunc 2>/dev/null \
+            || [ "$(tail -n 1 "$tmp" 2>/dev/null)" != "$replacement" ] \
+            || ! mv -f "$tmp" "$STATS_FILE"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+record_session_stats() {
+    local logfile="$1" elapsed_ms="$2" cut_short="$3"
+    local _stats_guard=false _stats_pending_signal="" _stats_rc=0
+    local _stats_row=""
+
+    case "$cut_short" in
+        0|1) ;;
+        *) return 1 ;;
+    esac
+
+    # Defer signals until the appended row and its guard agree. A signal
+    # during the append corrects that row before the handler runs.
+    if [ "${_CURRENT_STATS_LOGFILE:-}" = "$logfile" ]; then
+        if [ -n "${_CURRENT_STATS_PENDING_ROW:-}" ]; then
+            _stats_guard=true
+            trap '_stats_pending_signal=TERM; cut_short=1' TERM
+            trap '_stats_pending_signal=INT; cut_short=1' INT
+            _stats_row=$_CURRENT_STATS_PENDING_ROW
+            if [ "$cut_short" = "1" ] \
+                    && _mark_pending_stats_cut_short "$_stats_row"; then
+                _CURRENT_STATS_RECORDED=true
+                _CURRENT_STATS_PENDING_ROW=""
+            else
+                _stats_rc=1
+            fi
+            trap '_on_signal TERM' TERM
+            trap '_on_signal INT' INT
+            if [ -n "$_stats_pending_signal" ]; then
+                _on_signal "$_stats_pending_signal"
+            fi
+            return "$_stats_rc"
+        fi
+        if [ "${_CURRENT_STATS_RECORDED:-false}" = true ]; then
+            return 0
+        fi
+        _stats_guard=true
+        trap '_stats_pending_signal=TERM; cut_short=1' TERM
+        trap '_stats_pending_signal=INT; cut_short=1' INT
+    fi
+
+    if [ "$_stats_rc" -eq 0 ] \
+            && ! STATS_LINE=$(agent_extract_stats "$logfile"); then
+        _stats_rc=1
+    else
+        IFS=$'\t' read -r cost tok_in tok_out cache_rd cache_cr dur \
+            api_ms turns <<< "$STATS_LINE"
+        cost="${cost:-0}"; tok_in="${tok_in:-0}"; tok_out="${tok_out:-0}"
+        cache_rd="${cache_rd:-0}"; cache_cr="${cache_cr:-0}"
+        dur="${dur:-0}"; api_ms="${api_ms:-0}"; turns="${turns:-0}"
+
+        # Fall back to wall-clock time when the driver has no native timing.
+        [ "$dur" = "0" ] && dur="$elapsed_ms"
+        [ "$api_ms" = "0" ] && api_ms="$elapsed_ms"
+
+        # Compute cost from token counts when the driver does not report it.
+        if [ -n "${SWARM_PRICE_INPUT:-}" ]; then
+            if ! cost=$(awk \
+                    -v i="$tok_in" \
+                    -v o="$tok_out" \
+                    -v c="$cache_rd" \
+                    -v pi="$SWARM_PRICE_INPUT" \
+                    -v po="${SWARM_PRICE_OUTPUT:-0}" \
+                    -v pc="${SWARM_PRICE_CACHED:-0}" '
+                BEGIN {
+                    printf "%.6f", (i * pi + o * po + c * pc) / 1000000
+                }
+            '); then
+                _stats_rc=1
+            fi
+        fi
+
+        if [ "$_stats_rc" -eq 0 ] \
+                && ! mkdir -p "$(dirname "$STATS_FILE")"; then
+            _stats_rc=1
+        fi
+        if [ "$_stats_rc" -eq 0 ]; then
+            printf -v _stats_row \
+                "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s" \
+                "$(date +%s)" "$cost" "$tok_in" "$tok_out" \
+                "$cache_rd" "$cache_cr" "$dur" "$api_ms" "$turns" \
+                "$cut_short"
+            if $_stats_guard; then
+                _CURRENT_STATS_PENDING_ROW=$_stats_row
+            fi
+            if ! printf '%s\n' "$_stats_row" >> "$STATS_FILE"; then
+                _stats_rc=1
+            else
+                hlog "session end cost=\$${cost} in=${tok_in}" \
+                    "out=${tok_out} turns=${turns} time=${dur}ms"
+            fi
+        fi
+    fi
+
+    if $_stats_guard; then
+        trap '_on_signal TERM' TERM
+        trap '_on_signal INT' INT
+        if [ -n "$_stats_pending_signal" ]; then
+            _on_signal "$_stats_pending_signal"
+            return "$_stats_rc"
+        fi
+        if [ "$_stats_rc" -eq 0 ]; then
+            _CURRENT_STATS_RECORDED=true
+            _CURRENT_STATS_PENDING_ROW=""
+        fi
+    fi
+    return "$_stats_rc"
+}
+
 # Handle SIGTERM / SIGINT: kill the in-flight agent session so
 # `wait` in _run_agent_session returns, push any local commits
 # the agent already made this session, then exit with the
@@ -555,12 +868,13 @@ _run_agent_session() {
 # emergency push has time to land before SIGKILL.
 _on_signal() {
     local sig="$1"
-    local exit_code
+    local exit_code invocation_logfile
     case "$sig" in
         TERM) exit_code=143 ;;
         INT)  exit_code=130 ;;
         *)    exit_code=1   ;;
     esac
+    invocation_logfile="${_CURRENT_STATS_LOGFILE:-}"
     hlog_err "received SIG${sig}, attempting emergency push"
     if [ -n "${_SESSION_PID:-}" ] \
             && kill -0 "$_SESSION_PID" 2>/dev/null; then
@@ -569,7 +883,18 @@ _on_signal() {
         sleep 1
         kill -KILL "$_SESSION_PID" 2>/dev/null || true
     fi
+    if [ -n "$invocation_logfile" ]; then
+        if ! record_session_stats "$invocation_logfile" \
+                "$(( (SECONDS - _CURRENT_RUN_START) * 1000 ))" 1; then
+            hlog_err "failed to persist session stats"
+        fi
+    fi
     if cd /workspace 2>/dev/null; then
+        if [ -n "$invocation_logfile" ] \
+                && ! harness_append_provider_failure "$invocation_logfile" \
+                    "$exit_code" "" "${RETRY_INDEX:-0}"; then
+            hlog_err "failed to persist provider failure evidence"
+        fi
         _SEP_EMERGENCY=1
         _session_end_push || true
     fi
@@ -597,6 +922,8 @@ export SWARM_CFG_PROMPT="${SWARM_CFG_PROMPT:-${SWARM_PROMPT}}"
 export SWARM_CFG_SETUP="${SWARM_CFG_SETUP:-${SWARM_SETUP}}"
 
 hlog "starting driver=${SWARM_DRIVER} model=${SWARM_MODEL} prompt=${SWARM_PROMPT} context=${SWARM_CONTEXT}"
+_PROVIDER_EVIDENCE_FILE="/workspace/agent_logs/provider_failures_${AGENT_ID}.jsonl"
+_PROVIDER_EVIDENCE_STATE_FILE="/workspace/agent_logs/provider_failures_${AGENT_ID}.state"
 
 # Write the driver's activity jq filter to a file so the
 # activity-filter.sh subprocess (piped from agent_run) can read it.
@@ -653,6 +980,10 @@ CTXHOOK
                 > ".git/hooks/$_hook"
             chmod +x ".git/hooks/$_hook"
         done
+    fi
+
+    if ! harness_require_clean_provider_evidence_state; then
+        exit 1
     fi
 
     # Run project-specific setup if provided.
@@ -743,12 +1074,29 @@ HOOK
 fi
 
 cd /workspace
+if ! harness_require_clean_provider_evidence_state; then
+    exit 1
+fi
 STATS_FILE="/workspace/${STATS_FILE}"
 
 IDLE_COUNT=0
 IDLE_FILE="/workspace/agent_logs/idle_agent_${AGENT_ID}"
 RETRY_FILE="/workspace/agent_logs/retry_agent_${AGENT_ID}"
 rm -f "$RETRY_FILE"
+SESSION_SEQUENCE=0
+if [ -f "$_PROVIDER_EVIDENCE_FILE" ]; then
+    if ! SESSION_SEQUENCE=$(jq -sr '
+        [.[] | .session_sequence
+            | select(type == "number" and . >= 0 and floor == .)]
+        | max // 0
+    ' "$_PROVIDER_EVIDENCE_FILE" 2>/dev/null); then
+        SESSION_SEQUENCE=0
+        harness_set_provider_evidence_state pending || true
+        hlog_err "existing provider failure evidence is malformed"
+        exit 1
+    fi
+fi
+RETRY_INDEX=0
 
 # Install signal handlers after workspace setup so the emergency
 # push has a /workspace/.git to push from.  Setting these here,
@@ -815,37 +1163,25 @@ while true; do
     if [ "$INJECT_GIT_RULES" = "true" ] && [ -f /agent-system-prompt ]; then
         APPEND_FILE="/agent-system-prompt"
     fi
+    SESSION_SEQUENCE=$((SESSION_SEQUENCE + 1))
+    RETRY_INDEX=0
 
     AGENT_RUN_EXIT=0
-    _run_start=$SECONDS
+    _CURRENT_STATS_LOGFILE=""
+    : > "$LOGFILE"
+    _CURRENT_RUN_START=$SECONDS
+    _CURRENT_STATS_RECORDED=false
+    _CURRENT_STATS_PENDING_ROW=""
+    _CURRENT_STATS_LOGFILE=$LOGFILE
+    if ! harness_set_provider_evidence_state pending; then
+        hlog_err "failed to mark provider failure evidence pending"
+        exit 1
+    fi
     _run_agent_session "$SWARM_MODEL" "$(cat "$SWARM_PROMPT")" \
         "$LOGFILE" "$APPEND_FILE" || AGENT_RUN_EXIT=$?
-    _run_elapsed_ms=$(( (SECONDS - _run_start) * 1000 ))
+    _run_elapsed_ms=$(( (SECONDS - _CURRENT_RUN_START) * 1000 ))
 
-    # Extract usage stats via the driver.
-    STATS_LINE=$(agent_extract_stats "$LOGFILE")
-    IFS=$'\t' read -r cost tok_in tok_out cache_rd cache_cr dur api_ms turns <<< "$STATS_LINE"
-    cost="${cost:-0}"; tok_in="${tok_in:-0}"; tok_out="${tok_out:-0}"
-    cache_rd="${cache_rd:-0}"; cache_cr="${cache_cr:-0}"
-    dur="${dur:-0}"; api_ms="${api_ms:-0}"; turns="${turns:-0}"
-    # Fall back to wall-clock time when the driver has no native timing.
-    [ "${dur:-0}" = "0" ] && dur="$_run_elapsed_ms"
-    [ "${api_ms:-0}" = "0" ] && api_ms="$_run_elapsed_ms"
-
-    # Compute cost from token counts when the driver doesn't report
-    # it natively (e.g. Antigravity CLI).  Pricing is $/M tokens, passed
-    # via env vars from swarm (sourced from config "pricing" map).
-    if [ -n "${SWARM_PRICE_INPUT:-}" ]; then
-        cost=$(awk "BEGIN {printf \"%.6f\",
-            (${tok_in} * ${SWARM_PRICE_INPUT} + ${tok_out} * ${SWARM_PRICE_OUTPUT:-0} + ${cache_rd} * ${SWARM_PRICE_CACHED:-0}) / 1000000}")
-    fi
-
-    mkdir -p "$(dirname "$STATS_FILE")"
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-        "$(date +%s)" "$cost" "$tok_in" "$tok_out" \
-        "$cache_rd" "$cache_cr" "$dur" "$api_ms" "$turns" \
-        >> "$STATS_FILE"
-    hlog "session end cost=\$${cost} in=${tok_in} out=${tok_out} turns=${turns} time=${dur}ms"
+    record_session_stats "$LOGFILE" "$_run_elapsed_ms" 0
 
     # Ask the driver to detect fatal errors (model not found, auth
     # failure, etc.).  The driver inspects its own log format.
@@ -875,6 +1211,12 @@ while true; do
                 _retriable="zero_tokens"
             fi
         fi
+        if ! harness_append_provider_failure "$LOGFILE" "$AGENT_RUN_EXIT" \
+                "$_retriable" "$RETRY_INDEX"; then
+            hlog_err "failed to persist provider failure evidence"
+            _session_end_push || true
+            exit 1
+        fi
         if [ -n "$_retriable" ] && [ "$MAX_RETRY_WAIT" -gt 0 ]; then
             _backoff=30; _total_waited=0
             while [ "$_total_waited" -lt "$MAX_RETRY_WAIT" ]; do
@@ -889,36 +1231,45 @@ while true; do
                 fi
                 hlog "retry: starting session"
                 rm -f "$RETRY_FILE"
+                _CURRENT_STATS_LOGFILE=""
+                _CURRENT_STATS_PENDING_ROW=""
+                : > "$LOGFILE"
+                RETRY_INDEX=$((RETRY_INDEX + 1))
                 AGENT_RUN_EXIT=0
-                _run_start=$SECONDS
+                _CURRENT_RUN_START=$SECONDS
+                _CURRENT_STATS_RECORDED=false
+                _CURRENT_STATS_LOGFILE=$LOGFILE
+                if ! harness_set_provider_evidence_state pending; then
+                    hlog_err "failed to mark provider failure evidence pending"
+                    _session_end_push || true
+                    exit 1
+                fi
                 _run_agent_session "$SWARM_MODEL" "$(cat "$SWARM_PROMPT")" \
                     "$LOGFILE" "$APPEND_FILE" || AGENT_RUN_EXIT=$?
-                _run_elapsed_ms=$(( (SECONDS - _run_start) * 1000 ))
-                STATS_LINE=$(agent_extract_stats "$LOGFILE")
-                IFS=$'\t' read -r cost tok_in tok_out cache_rd cache_cr dur api_ms turns <<< "$STATS_LINE"
-                cost="${cost:-0}"; tok_in="${tok_in:-0}"; tok_out="${tok_out:-0}"
-                cache_rd="${cache_rd:-0}"; cache_cr="${cache_cr:-0}"
-                dur="${dur:-0}"; api_ms="${api_ms:-0}"; turns="${turns:-0}"
-                [ "${dur:-0}" = "0" ] && dur="$_run_elapsed_ms"
-                [ "${api_ms:-0}" = "0" ] && api_ms="$_run_elapsed_ms"
-                if [ -n "${SWARM_PRICE_INPUT:-}" ]; then
-                    cost=$(awk "BEGIN {printf \"%.6f\",
-                        (${tok_in} * ${SWARM_PRICE_INPUT} + ${tok_out} * ${SWARM_PRICE_OUTPUT:-0} + ${cache_rd} * ${SWARM_PRICE_CACHED:-0}) / 1000000}")
-                fi
-                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-                    "$(date +%s)" "$cost" "$tok_in" "$tok_out" \
-                    "$cache_rd" "$cache_cr" "$dur" "$api_ms" "$turns" \
-                    >> "$STATS_FILE"
+                _run_elapsed_ms=$(( (SECONDS - _CURRENT_RUN_START) * 1000 ))
+                record_session_stats "$LOGFILE" "$_run_elapsed_ms" 0
                 FATAL_MSG=""
                 if type -t agent_detect_fatal &>/dev/null; then
                     FATAL_MSG=$(agent_detect_fatal "$LOGFILE" "$AGENT_RUN_EXIT")
                 fi
                 if [ -z "$FATAL_MSG" ]; then
+                    if ! harness_append_provider_failure "$LOGFILE" \
+                            "$AGENT_RUN_EXIT" "" "$RETRY_INDEX"; then
+                        hlog_err "failed to persist provider failure evidence"
+                        _session_end_push || true
+                        exit 1
+                    fi
                     hlog "retry: session succeeded"
                     rm -f "$RETRY_FILE"
                     break
                 fi
                 _retriable=$(agent_is_retriable "$LOGFILE" "$AGENT_RUN_EXIT" || true)
+                if ! harness_append_provider_failure "$LOGFILE" \
+                        "$AGENT_RUN_EXIT" "$_retriable" "$RETRY_INDEX"; then
+                    hlog_err "failed to persist provider failure evidence"
+                    _session_end_push || true
+                    exit 1
+                fi
                 if [ -z "$_retriable" ]; then
                     hlog_err "fatal (non-retriable): ${FATAL_MSG}"
                     hlog_err "exiting due to unrecoverable error"
@@ -937,6 +1288,13 @@ while true; do
         else
             hlog_err "fatal: ${FATAL_MSG}"
             hlog_err "exiting due to unrecoverable error"
+            _session_end_push || true
+            exit 1
+        fi
+    else
+        if ! harness_append_provider_failure "$LOGFILE" \
+                "$AGENT_RUN_EXIT" "" "$RETRY_INDEX"; then
+            hlog_err "failed to persist provider failure evidence"
             _session_end_push || true
             exit 1
         fi
