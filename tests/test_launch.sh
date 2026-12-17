@@ -4449,6 +4449,12 @@ case "$1" in
                 jq -r '"/\(.name)|\(.labels["swarm-core.project"] // "")|\(.labels["swarm-core.checkout"] // "")|\(.labels["swarm-core.engagement-token"] // "")"' <<< "$c" ;;
             *) printf '%s\n' "$c" ;;
         esac ;;
+    image)
+        [ "$2" = inspect ] || exit 99
+        case "$*" in
+            *'{{.Id}}'*) printf '%s\n' "$V_IMAGE_ID" ;;
+            *) printf '%s\n' fake ;;
+        esac ;;
     run)
         jq -nc '$ARGS.positional' --args -- "$@" >> "$d/argv.jsonl"
         fails run && exit 125
@@ -4466,6 +4472,7 @@ case "$1" in
             exit 1
         fi
         fails build && exit 1 ;;
+    tag) ;;
     stop)
         id="${*: -1}"
         if fails stop-gone; then
@@ -4502,6 +4509,8 @@ chmod +x "$_v_bin/docker"
 
 _v_checkout=$(swarm_checkout_path "$_st_repo")
 _v_img="start-repo-agent"
+_v_image_id="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+export V_IMAGE_ID="$_v_image_id"
 # Two agents in slim context, a post-process, and docker_args that try
 # to replace what the engine sets: auto-remove, a restart policy, a
 # name.
@@ -4590,6 +4599,8 @@ _v_eng=$(jq -r .engagement_id "$V_STATE" 2>/dev/null)
 _v_tok=$(jq -r .engagement_token "$V_STATE" 2>/dev/null)
 assert_eq "and a token of 16 hex digits" "true" \
     "$(grep -qE '^[0-9a-f]{16}$' <<< "$_v_tok" && echo true || echo false)"
+assert_eq "the engagement records its immutable image" "$_v_image_id" \
+    "$(jq -r .image_id "$V_STATE" 2>/dev/null)"
 assert_eq "one volume per agent" "2" \
     "$(find "$V_DIR/vols" -type f | wc -l | tr -d ' ')"
 for _v_i in 1 2; do
@@ -4643,8 +4654,10 @@ assert_eq "mounted after docker_args, with the policies and its name" "1" \
     "$(grep -F -- "|run --rm --restart always --name other -it --mount type=bind,src=$V_RT/upstream.git,dst=/upstream " "$V_DIR/log" | grep -cF -- " --mount type=volume,src=${_v_vol:-none},dst=/workspace --label swarm-core.engagement=${_v_eng} --label swarm-core.engagement-token=${_v_tok} --label swarm-core.role=interactive --label swarm-core.profile-index=1 --label swarm-core.agent-number= --restart no --rm=false --name ${_v_sess} " || true)"
 assert_eq "its session record names the daemon" "daemon=daemon-a" \
     "$(grep '^daemon=' "$V_RT/interactive-${_v_sess}.pending" 2>/dev/null)"
-assert_eq "joining builds the image too" "1" \
-    "$(grep -c '|build ' "$V_DIR/log" || true)"
+assert_eq "joining reuses the engagement's immutable image without rebuilding" \
+    "0|1" \
+    "$(grep -c '|build ' "$V_DIR/log" || true)|$(grep -cF \
+        "image inspect -f {{.Id}} $_v_image_id" "$V_DIR/log" || true)"
 
 # post-process: docker run fails here, which ends it before it waits.
 : > "$V_DIR/log"
@@ -4700,6 +4713,45 @@ assert_eq "archived post-process with another token is refused" "1" "$_v_rc"
 assert_eq "the refused archived join leaves staging unpublished" "yes|no" \
     "$([ -d "$V_RT/upstream.git.new" ] && echo yes || echo no)|$(
         [ -e "$V_RT/upstream.git" ] && echo yes || echo no)"
+
+# Once the token and daemon match, exact reprocessing may discard only its
+# interrupted mirror staging and deterministically rebuild it.
+mkdir -p "$V_RT/mirrors/1.git.new"
+printf 'interrupted\n' > "$V_RT/mirrors/manifest.json.new"
+echo run > "$V_DIR/fail"
+: > "$V_DIR/log"
+_v_rc=0
+_v_out=$(SWARM_ENGAGEMENT_TOKEN=aaaaaaaaaaaaaaaa \
+    SWARM_REPROCESS_BASE="$_v_reprocess_base" \
+    SWARM_REPROCESS_HEAD="$_v_reprocess_head" \
+    SWARM_REPROCESS_REFS_SHA256="$_v_reprocess_refs" \
+    v_run post-process) || _v_rc=$?
+rm -f "$V_DIR/fail"
+assert_eq "archived post-process rebuilds interrupted mirror staging" \
+    "125|no|no|1" \
+    "$_v_rc|$([ -e "$V_RT/mirrors/manifest.json.new" ] \
+        && echo yes || echo no)|$([ -e "$V_RT/mirrors/1.git.new" ] \
+        && echo yes || echo no)|$(grep -c '|run ' "$V_DIR/log" || true)"
+
+# Archived state decides the mode. Omitting provenance or the token must fail
+# closed before a container starts, never fall back to ordinary harvesting.
+for _v_missing in provenance token; do
+    echo run > "$V_DIR/fail"
+    : > "$V_DIR/log"
+    _v_rc=0
+    if [ "$_v_missing" = provenance ]; then
+        _v_out=$(SWARM_ENGAGEMENT_TOKEN=aaaaaaaaaaaaaaaa \
+            v_run post-process) || _v_rc=$?
+    else
+        _v_out=$(SWARM_REPROCESS_BASE="$_v_reprocess_base" \
+            SWARM_REPROCESS_HEAD="$_v_reprocess_head" \
+            SWARM_REPROCESS_REFS_SHA256="$_v_reprocess_refs" \
+            v_run post-process) || _v_rc=$?
+    fi
+    rm -f "$V_DIR/fail"
+    assert_eq "archived post-process without $_v_missing is refused" \
+        "1|0" "$_v_rc|$(grep -c '|run ' "$V_DIR/log" || true)"
+done
 
 # --- volume failures stop before any docker run ----------------------
 # Creation fails; the labels read back are not the ones set (another
@@ -6188,6 +6240,46 @@ for _v_step in publish clone; do
     v_target_on v_run start >/dev/null || _v_rc=$?
     assert_eq "  then a start works" "0" "$_v_rc"
 done
+
+# Recovery validates an interrupted target snapshot in place. A damaged
+# candidate must never be published as target.git, even transiently.
+v_new
+: > "$V_DIR/fail-publish"
+v_target_on v_shimmed v_run start >/dev/null 2>&1 || true
+rm -f "$V_DIR/fail-publish"
+_v_target_stage=""
+for _v_candidate in "$V_RT"/.target-prep.*; do
+    [ -d "$_v_candidate" ] || continue
+    _v_target_stage="$_v_candidate"
+done
+rm -rf "$_v_target_stage/objects"
+git clone -q --bare --no-local "$_st_repo" "$V_RT/upstream.git.new"
+git -C "$_st_repo" for-each-ref --sort=refname \
+    --format='%(refname) %(objectname)' \
+    > "$V_RT/upstream.git.new/.swarm-source-refs"
+_v_reprocess_refs=$(_hl_sha256 \
+    < "$V_RT/upstream.git.new/.swarm-source-refs" | cut -d' ' -f1)
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    prepare_archived_bare_repo "$V_RT/upstream.git.new" \
+        "$_v_reprocess_base" "$_v_reprocess_head"
+)
+jq -c --arg head "$_v_reprocess_head" --arg refs "$_v_reprocess_refs" \
+    '.mirror_commit = $head | .mirror_refs_sha256 = $refs' "$V_STATE" \
+    > "$V_STATE.new"
+mv "$V_STATE.new" "$V_STATE"
+_v_target_token=$(jq -r .engagement_token "$V_STATE")
+_v_rc=0
+SWARM_ENGAGEMENT_TOKEN="$_v_target_token" \
+    SWARM_REPROCESS_BASE="$_v_reprocess_base" \
+    SWARM_REPROCESS_HEAD="$_v_reprocess_head" \
+    SWARM_REPROCESS_REFS_SHA256="$_v_reprocess_refs" \
+    v_run post-process >/dev/null 2>&1 || _v_rc=$?
+assert_eq "damaged archived target staging is refused before publication" \
+    "1|no|yes" \
+    "$_v_rc|$([ -e "$V_RT/target.git" ] && echo yes || echo no)|$(
+        [ -d "$_v_target_stage" ] && echo yes || echo no)"
 
 # Post-process and interactive create a targeted engagement on their
 # own too (docker run fails here after logging: post-process ends at

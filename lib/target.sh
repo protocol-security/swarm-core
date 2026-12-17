@@ -1005,7 +1005,7 @@ swarm_target_record_check() {
 # wait before it polls; it reads the input variables and never sets or
 # exports them.  A fault in the snapshot gets the way out added.
 swarm_target_join_check() {
-    local state="$1" runtime="$2" rc=0
+    local state="$1" runtime="$2" snapshot="${3:-$2/target.git}" rc=0
     swarm_target_record_check "$state" || return 1
     $SWARM_TARGET_RECORDED || return 0
     SWARM_TARGET_LOCAL_SECS=$(swarm_target_seconds \
@@ -1021,7 +1021,7 @@ swarm_target_join_check() {
         echo "ERROR: cannot make a temporary directory." >&2
         return 1
     }
-    _swarm_target_snapshot_check "$runtime/target.git" || rc=$?
+    _swarm_target_snapshot_check "$snapshot" || rc=$?
     rm -rf -- "$SWARM_TARGET_TMP" 2>/dev/null || true
     if [ "$rc" -eq 1 ]; then
         echo "  A damaged snapshot cannot be repaired in place: stop the" \

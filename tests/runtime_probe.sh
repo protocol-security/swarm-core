@@ -92,6 +92,27 @@ cat > "$WORKDIR/profiles.json" <<'EOF'
 ]
 EOF
 
+cat > "$WORKDIR/fake-only-profiles.json" <<'EOF'
+[
+  {"driver":"fake","model":"fake-only","auth":"none"}
+]
+EOF
+(
+    cd "$CHECKOUT"
+    env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign \
+        GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=tag.gpgsign \
+        GIT_CONFIG_VALUE_1=false SWARM_PROJECT="$PROJECT" \
+        SWARM_RUNTIME_DIR="$RUNTIME_DIR" SWARM_IMAGE_ID="$IMAGE_ID" \
+        "$REPO_ROOT/bin/swarm" control \
+        --interface swarm-core.control/v1 probe \
+        --profiles "$WORKDIR/fake-only-profiles.json"
+) > "$WORKDIR/fake-only-result.json"
+check "exact probe image may contain unrequested drivers" \
+    "$(jq -c '[.schema,.results[0].driver,.results[0].result]' \
+        "$WORKDIR/fake-only-result.json")" \
+    '["swarm-core.probe/v1","fake","success"]'
+
 before_containers=$(docker ps -aq --filter "label=swarm-core.project=${PROJECT}" \
     | wc -l | tr -d ' ')
 before_volumes=$(docker volume ls -q \

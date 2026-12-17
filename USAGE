@@ -853,10 +853,14 @@ POST-PROCESSING
             The lowercase SHA-256 of the archived source ref inventory,
             sorted by ref name as "<ref> <object-id>" lines.
 
-    Omitting any one is an error. The values must match base_commit,
-    mirror_commit and mirror_refs_sha256 in the recorded state. post-process
-    checks SWARM_ENGAGEMENT_TOKEN and the recorded Docker daemon before it
-    publishes staged target, bare-repository or submodule-mirror state.
+    Omitting any one, omitting the recorded engagement token, or supplying
+    these inputs without an existing archived engagement is an error. Archived
+    fields in recorded state also select this contract, so a caller cannot
+    accidentally downgrade a retry to ordinary post-processing. The values
+    must match base_commit, mirror_commit and mirror_refs_sha256 in the
+    recorded state. post-process checks SWARM_ENGAGEMENT_TOKEN and the
+    recorded Docker daemon before it publishes staged target, bare-repository
+    or submodule-mirror state.
 
     post-process refuses while numbered agents of the engagement run: stop them
     ('swarm stop --numbered') or wait for them first. A post-process
