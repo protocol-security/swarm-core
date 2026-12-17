@@ -4714,6 +4714,45 @@ assert_eq "the refused archived join leaves staging unpublished" "yes|no" \
     "$([ -d "$V_RT/upstream.git.new" ] && echo yes || echo no)|$(
         [ -e "$V_RT/upstream.git" ] && echo yes || echo no)"
 
+# Once the token and daemon match, exact reprocessing may discard only its
+# interrupted mirror staging and deterministically rebuild it.
+mkdir -p "$V_RT/mirrors/1.git.new"
+printf 'interrupted\n' > "$V_RT/mirrors/manifest.json.new"
+echo run > "$V_DIR/fail"
+: > "$V_DIR/log"
+_v_rc=0
+_v_out=$(SWARM_ENGAGEMENT_TOKEN=aaaaaaaaaaaaaaaa \
+    SWARM_REPROCESS_BASE="$_v_reprocess_base" \
+    SWARM_REPROCESS_HEAD="$_v_reprocess_head" \
+    SWARM_REPROCESS_REFS_SHA256="$_v_reprocess_refs" \
+    v_run post-process) || _v_rc=$?
+rm -f "$V_DIR/fail"
+assert_eq "archived post-process rebuilds interrupted mirror staging" \
+    "125|no|no|1" \
+    "$_v_rc|$([ -e "$V_RT/mirrors/manifest.json.new" ] \
+        && echo yes || echo no)|$([ -e "$V_RT/mirrors/1.git.new" ] \
+        && echo yes || echo no)|$(grep -c '|run ' "$V_DIR/log" || true)"
+
+# Archived state decides the mode. Omitting provenance or the token must fail
+# closed before a container starts, never fall back to ordinary harvesting.
+for _v_missing in provenance token; do
+    echo run > "$V_DIR/fail"
+    : > "$V_DIR/log"
+    _v_rc=0
+    if [ "$_v_missing" = provenance ]; then
+        _v_out=$(SWARM_ENGAGEMENT_TOKEN=aaaaaaaaaaaaaaaa \
+            v_run post-process) || _v_rc=$?
+    else
+        _v_out=$(SWARM_REPROCESS_BASE="$_v_reprocess_base" \
+            SWARM_REPROCESS_HEAD="$_v_reprocess_head" \
+            SWARM_REPROCESS_REFS_SHA256="$_v_reprocess_refs" \
+            v_run post-process) || _v_rc=$?
+    fi
+    rm -f "$V_DIR/fail"
+    assert_eq "archived post-process without $_v_missing is refused" \
+        "1|0" "$_v_rc|$(grep -c '|run ' "$V_DIR/log" || true)"
+done
+
 # --- volume failures stop before any docker run ----------------------
 # Creation fails; the labels read back are not the ones set (another
 # volume of that name); the name is taken; Docker cannot say.
@@ -6201,6 +6240,46 @@ for _v_step in publish clone; do
     v_target_on v_run start >/dev/null || _v_rc=$?
     assert_eq "  then a start works" "0" "$_v_rc"
 done
+
+# Recovery validates an interrupted target snapshot in place. A damaged
+# candidate must never be published as target.git, even transiently.
+v_new
+: > "$V_DIR/fail-publish"
+v_target_on v_shimmed v_run start >/dev/null 2>&1 || true
+rm -f "$V_DIR/fail-publish"
+_v_target_stage=""
+for _v_candidate in "$V_RT"/.target-prep.*; do
+    [ -d "$_v_candidate" ] || continue
+    _v_target_stage="$_v_candidate"
+done
+rm -rf "$_v_target_stage/objects"
+git clone -q --bare --no-local "$_st_repo" "$V_RT/upstream.git.new"
+git -C "$_st_repo" for-each-ref --sort=refname \
+    --format='%(refname) %(objectname)' \
+    > "$V_RT/upstream.git.new/.swarm-source-refs"
+_v_reprocess_refs=$(_hl_sha256 \
+    < "$V_RT/upstream.git.new/.swarm-source-refs" | cut -d' ' -f1)
+(
+    # shellcheck source=/dev/null
+    source "$TMPDIR/hl_funcs.sh"
+    prepare_archived_bare_repo "$V_RT/upstream.git.new" \
+        "$_v_reprocess_base" "$_v_reprocess_head"
+)
+jq -c --arg head "$_v_reprocess_head" --arg refs "$_v_reprocess_refs" \
+    '.mirror_commit = $head | .mirror_refs_sha256 = $refs' "$V_STATE" \
+    > "$V_STATE.new"
+mv "$V_STATE.new" "$V_STATE"
+_v_target_token=$(jq -r .engagement_token "$V_STATE")
+_v_rc=0
+SWARM_ENGAGEMENT_TOKEN="$_v_target_token" \
+    SWARM_REPROCESS_BASE="$_v_reprocess_base" \
+    SWARM_REPROCESS_HEAD="$_v_reprocess_head" \
+    SWARM_REPROCESS_REFS_SHA256="$_v_reprocess_refs" \
+    v_run post-process >/dev/null 2>&1 || _v_rc=$?
+assert_eq "damaged archived target staging is refused before publication" \
+    "1|no|yes" \
+    "$_v_rc|$([ -e "$V_RT/target.git" ] && echo yes || echo no)|$(
+        [ -d "$_v_target_stage" ] && echo yes || echo no)"
 
 # Post-process and interactive create a targeted engagement on their
 # own too (docker run fails here after logging: post-process ends at
