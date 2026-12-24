@@ -53,8 +53,9 @@ if ! jq -ce '
     type == "string" and length > 0 and length <= $n
     and (test("[[:cntrl:]]") | not);
   def allowed_keys:
-    (keys - ["access_program", "auth", "driver", "effort", "model",
-             "probe"])
+    (keys - ["access_program", "auth", "claude_code_version",
+             "codex_cli_version", "driver", "effort", "model",
+             "pi_version", "probe"])
     | length == 0;
   select(type == "array" and length > 0 and length <= 64)
   | select(all(.[];
@@ -67,12 +68,21 @@ if ! jq -ce '
       and ((has("access_program") | not)
            or (.access_program | bounded(64)))
       and ((has("probe") | not) or (.probe | type == "boolean"))
+      and ((has("claude_code_version") | not)
+           or (.claude_code_version | bounded(64)))
+      and ((has("codex_cli_version") | not)
+           or (.codex_cli_version | bounded(64)))
+      and ((has("pi_version") | not)
+           or (.pi_version | bounded(64)))
       and (if has("access_program")
            then .driver == "codex-cli"
                 and .access_program == "daybreak_blue"
            else true end)))
   | map({driver, model, effort: (.effort // null), auth,
          access_program: (.access_program // null),
+         claude_code_version: (.claude_code_version // null),
+         codex_cli_version: (.codex_cli_version // null),
+         pi_version: (.pi_version // null),
          probe: (if has("probe") then .probe else true end)})
   | reduce .[] as $profile
       ([]; if index($profile) == null then . + [$profile] else . end)
@@ -132,9 +142,33 @@ if [ -n "$requested" ]; then
         fi
     done
 else
+    probe_version() {
+        local key="$1"
+        jq -er --arg key "$key" '
+            [.[][$key] | select(. != null)] | unique
+            | if length <= 1 then .[0] // ""
+              else error("conflicting version pins") end
+        ' "$NORMALIZED"
+    }
+    CLAUDE_CODE_VERSION=$(probe_version claude_code_version) \
+        || probe_fail 1 invalid-profiles \
+            "profiles contain conflicting Claude Code versions"
+    CODEX_CLI_VERSION=$(probe_version codex_cli_version) \
+        || probe_fail 1 invalid-profiles \
+            "profiles contain conflicting Codex CLI versions"
+    PI_VERSION=$(probe_version pi_version) \
+        || probe_fail 1 invalid-profiles \
+            "profiles contain conflicting Pi versions"
+    BUILD_ARGS=(--build-arg "SWARM_AGENTS=${DRIVERS}")
+    [ -z "$CLAUDE_CODE_VERSION" ] \
+        || BUILD_ARGS+=(--build-arg "CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}")
+    [ -z "$CODEX_CLI_VERSION" ] \
+        || BUILD_ARGS+=(--build-arg "CODEX_CLI_VERSION=${CODEX_CLI_VERSION}")
+    [ -z "$PI_VERSION" ] \
+        || BUILD_ARGS+=(--build-arg "PI_VERSION=${PI_VERSION}")
     IID_FILE="$PROBE_TMP/image.id"
     if ! docker build --iidfile "$IID_FILE" \
-            --build-arg "SWARM_AGENTS=${DRIVERS}" \
+            "${BUILD_ARGS[@]}" \
             -f "$SWARM_DIR/Dockerfile" "$SWARM_DIR" \
             > "$PROBE_TMP/build.out" 2> "$PROBE_TMP/build.err"; then
         probe_fail 1 image-build "cannot build the probe image"

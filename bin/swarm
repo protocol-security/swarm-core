@@ -2139,26 +2139,24 @@ cmd_post_process() {
         reprocess_requested=true
     fi
     if $reprocess_requested; then
-        if [ -z "$pp_engaged" ]; then
-            echo "ERROR: archived reprocessing needs an existing recorded engagement." >&2
-            exit 1
-        fi
-        if [ -z "${SWARM_ENGAGEMENT_TOKEN+x}" ] \
-                || [ -z "${SWARM_ENGAGEMENT_TOKEN:-}" ]; then
-            echo "ERROR: archived reprocessing needs the recorded engagement token." >&2
-            exit 1
-        fi
         if [ -z "${SWARM_REPROCESS_BASE:-}" ] \
                 || [ -z "${SWARM_REPROCESS_HEAD:-}" ] \
                 || [ -z "${SWARM_REPROCESS_REFS_SHA256:-}" ]; then
             echo "ERROR: archived reprocessing needs an exact base, HEAD, and ref inventory." >&2
             exit 1
         fi
-        if ! printf '%s' "$recorded_state" | jq -e '
-                has("mirror_commit") and has("mirror_refs_sha256")
-            ' >/dev/null; then
-            echo "ERROR: archived reprocessing inputs require archived engagement state." >&2
-            exit 1
+        if [ -n "$pp_engaged" ]; then
+            if [ -z "${SWARM_ENGAGEMENT_TOKEN+x}" ] \
+                    || [ -z "${SWARM_ENGAGEMENT_TOKEN:-}" ]; then
+                echo "ERROR: archived reprocessing needs the recorded engagement token." >&2
+                exit 1
+            fi
+            if ! printf '%s' "$recorded_state" | jq -e '
+                    has("mirror_commit") and has("mirror_refs_sha256")
+                ' >/dev/null; then
+                echo "ERROR: archived reprocessing inputs require archived engagement state." >&2
+                exit 1
+            fi
         fi
     fi
     if [ -n "$pp_engaged" ]; then

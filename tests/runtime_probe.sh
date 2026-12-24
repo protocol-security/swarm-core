@@ -87,7 +87,8 @@ cat > "$WORKDIR/profiles.json" <<'EOF'
 [
   {"driver":"fake","model":"fake-a","effort":"low","auth":"none"},
   {"driver":"fake","model":"fake-a","effort":"low","auth":"none"},
-  {"driver":"pi","model":"pi-model","auth":"apikey","probe":false},
+  {"driver":"pi","model":"pi-model","auth":"apikey","probe":false,
+   "pi_version":"1.8.0"},
   {"driver":"fake","model":"fake-b","auth":"none"}
 ]
 EOF
@@ -159,6 +160,12 @@ check "non-failures have no failure object" \
 check "probe build captures a validated immutable iid" \
     "$(jq -r '.image_id | test("^sha256:[0-9a-f]{64}$")' \
         "$WORKDIR/iid-result.json")" true
+_probe_built_image=$(jq -r .image_id "$WORKDIR/iid-result.json")
+_probe_pi_version=$(docker run --rm --pull never \
+    --entrypoint pi "$_probe_built_image" --version)
+check "probe build uses the pinned Pi version" \
+    "$([[ "$_probe_pi_version" == *"1.8.0"* ]] && echo true || echo false)" \
+    true
 _probe_lifecycle_tag=probe-checkout-agent
 check "normalized project probe does not mutate its lifecycle image tag" \
     "$(docker image inspect "$_probe_lifecycle_tag" >/dev/null 2>&1 \
