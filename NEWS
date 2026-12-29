@@ -18,15 +18,16 @@ Unreleased
   - Select Codex Daybreak only with
     '"access_program": "daybreak_blue"'; remove CODEX_DAYBREAK. Add the
     swarm-core.control/v1 probe action with a fixed harmless prompt, stable
-    profile deduplication and ordering, bounded results, and strict reuse of a
-    full immutable SWARM_IMAGE_ID whose label matches the canonical complete
-    driver set. Persist that image ID and fail closed on missing or mismatched
-    images.
+    profile deduplication and ordering, bounded results, CLI version pins for
+    the image build, and strict reuse of a full immutable SWARM_IMAGE_ID whose
+    label matches the canonical complete driver set. Persist that image ID and
+    fail closed on missing or mismatched images.
   - Let an orchestrator re-run post-processing from an exact archived base,
-    HEAD and source-ref inventory. Require SWARM_REPROCESS_BASE,
-    SWARM_REPROCESS_HEAD and SWARM_REPROCESS_REFS_SHA256 together; verify the
-    recorded engagement token and Docker daemon before restoring staged state,
-    and validate an already-published bare repository on crash recovery.
+    HEAD and source-ref inventory. A fresh runtime records its own engagement
+    and token before launch; resumed runtimes verify the recorded token and
+    Docker daemon. Require SWARM_REPROCESS_BASE, SWARM_REPROCESS_HEAD and
+    SWARM_REPROCESS_REFS_SHA256 together, and validate an already-published
+    bare repository on crash recovery.
   - Append cut_short to session stats, count per-agent and total
     cut_short_sessions, and continue reading legacy nine-column stats rows.
 

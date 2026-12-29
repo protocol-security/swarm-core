@@ -1930,6 +1930,19 @@ CONTROL INTERFACE A program that drives engagements (a CI job, a scheduler)
         access_program  optional nonempty printable string, at most 64
                         characters; only "daybreak_blue", and only with
                         driver "codex-cli"
+        probe           optional boolean; false keeps the driver in the image
+                        but skips its provider check
+        claude_code_version
+        codex_cli_version
+        pi_version      optional nonempty string, at most 64 characters;
+                        begins with an alphanumeric character and otherwise
+                        contains only alphanumerics, '.', '_', '+' or '-'
+
+    When probe builds an image, every profile that sets the same version key
+    must use the same value. Conflicting pins fail validation. When
+    SWARM_IMAGE_ID selects an existing immutable image, probe does not compare
+    version pins with that image; it validates the image ID and required
+    driver set instead.
 
     No other keys are accepted. Missing optional fields normalize to null.
     Exact normalized duplicates are checked once; distinct profiles and their

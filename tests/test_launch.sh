@@ -4678,6 +4678,28 @@ assert_eq "post-process gets a volume of its own" "true" \
 assert_eq "mounted after docker_args, with the policies and its name" "1" \
     "$(grep -F -- "|run --rm --restart always --name other -d --mount type=bind,src=$V_RT/upstream.git,dst=/upstream " "$V_DIR/log" | grep -cF -- " --mount type=volume,src=${_v_vol:-none},dst=/workspace --label swarm-core.engagement=${_v_eng} --label swarm-core.engagement-token=${_v_tok} --label swarm-core.role=post-process --label swarm-core.profile-index= --label swarm-core.agent-number= --restart no --rm=false --name ${_v_img}-post " || true)"
 
+# A clean runtime may begin an archived post-process-only engagement. The
+# caller has no core token yet; core creates and records it before Docker run.
+v_new
+_v_fresh_base=$(git -C "$_st_repo" rev-parse HEAD)
+_v_fresh_head="$_v_fresh_base"
+_v_fresh_refs=$(git -C "$_st_repo" for-each-ref --sort=refname \
+    --format='%(refname) %(objectname)' | _hl_sha256 | cut -d' ' -f1)
+echo run > "$V_DIR/fail"
+_v_rc=0
+_v_out=$(SWARM_REPROCESS_BASE="$_v_fresh_base" \
+    SWARM_REPROCESS_HEAD="$_v_fresh_head" \
+    SWARM_REPROCESS_REFS_SHA256="$_v_fresh_refs" \
+    v_run post-process) || _v_rc=$?
+rm -f "$V_DIR/fail"
+assert_eq "a fresh archived post-process records its runtime before launch" \
+    "125|$_v_fresh_base|$_v_fresh_head|$_v_fresh_refs|true|1" \
+    "$_v_rc|$(jq -r .base_commit "$V_STATE" 2>/dev/null)|$(
+        jq -r .mirror_commit "$V_STATE" 2>/dev/null)|$(
+        jq -r .mirror_refs_sha256 "$V_STATE" 2>/dev/null)|$(
+        jq -r '.engagement_token | test("^[0-9a-f]{16}$")' \
+            "$V_STATE" 2>/dev/null)|$(grep -c '|run ' "$V_DIR/log" || true)"
+
 # Archived recovery is gated like every other join. A stale caller must not
 # publish the staged bare repository before its engagement token is refused.
 v_new
@@ -6906,6 +6928,47 @@ assert_eq "probe driver set is canonical across profile order" \
     "$(probe_driver_set "$TMPDIR/probe-drivers-a.json")|$(probe_driver_set \
         "$TMPDIR/probe-drivers-b.json")"
 
+_probe_bin="$TMPDIR/probe-bin"
+mkdir -p "$_probe_bin"
+cat > "$_probe_bin/docker" <<'EOF'
+#!/bin/bash
+exit 99
+EOF
+chmod +x "$_probe_bin/docker"
+for _probe_version_key in claude_code_version codex_cli_version pi_version; do
+    cat > "$TMPDIR/probe-unsafe-version.json" <<EOF
+[{"driver":"fake","model":"fake-model","auth":"none",
+  "${_probe_version_key}":"1.2.* bad"}]
+EOF
+    rc=0
+    PATH="$_probe_bin:$PATH" DOCKER_CONTEXT=probe-test \
+        SWARM_PROJECT=probe-version-test \
+        "$TESTS_DIR/../libexec/probe" \
+        --profiles "$TMPDIR/probe-unsafe-version.json" \
+        > "$TMPDIR/probe-unsafe-version.out" \
+        2> "$TMPDIR/probe-unsafe-version.err" || rc=$?
+    assert_eq "${_probe_version_key} rejects unsafe version syntax" \
+        "1|swarm-core: invalid-profiles" \
+        "${rc}|$(cut -d: -f1-2 "$TMPDIR/probe-unsafe-version.err")"
+done
+
+cat > "$TMPDIR/probe-conflicting-versions.json" <<'EOF'
+[
+  {"driver":"fake","model":"fake-a","auth":"none","pi_version":"1.0.0"},
+  {"driver":"fake","model":"fake-b","auth":"none","pi_version":"2.0.0"}
+]
+EOF
+rc=0
+PATH="$_probe_bin:$PATH" DOCKER_CONTEXT=probe-test \
+    SWARM_PROJECT=probe-version-test \
+    "$TESTS_DIR/../libexec/probe" \
+    --profiles "$TMPDIR/probe-conflicting-versions.json" \
+    > "$TMPDIR/probe-conflicting-versions.out" \
+    2> "$TMPDIR/probe-conflicting-versions.err" || rc=$?
+assert_eq "probe rejects conflicting version pins before image build" \
+    "1|swarm-core: invalid-profiles" \
+    "${rc}|$(sed -n '$p' "$TMPDIR/probe-conflicting-versions.err" \
+        | cut -d: -f1-2)"
 
 echo ""
 echo "=== 66. Exact immutable image selection ==="
