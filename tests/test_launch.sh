@@ -6928,6 +6928,47 @@ assert_eq "probe driver set is canonical across profile order" \
     "$(probe_driver_set "$TMPDIR/probe-drivers-a.json")|$(probe_driver_set \
         "$TMPDIR/probe-drivers-b.json")"
 
+_probe_bin="$TMPDIR/probe-bin"
+mkdir -p "$_probe_bin"
+cat > "$_probe_bin/docker" <<'EOF'
+#!/bin/bash
+exit 99
+EOF
+chmod +x "$_probe_bin/docker"
+for _probe_version_key in claude_code_version codex_cli_version pi_version; do
+    cat > "$TMPDIR/probe-unsafe-version.json" <<EOF
+[{"driver":"fake","model":"fake-model","auth":"none",
+  "${_probe_version_key}":"1.2.* bad"}]
+EOF
+    rc=0
+    PATH="$_probe_bin:$PATH" DOCKER_CONTEXT=probe-test \
+        SWARM_PROJECT=probe-version-test \
+        "$TESTS_DIR/../libexec/probe" \
+        --profiles "$TMPDIR/probe-unsafe-version.json" \
+        > "$TMPDIR/probe-unsafe-version.out" \
+        2> "$TMPDIR/probe-unsafe-version.err" || rc=$?
+    assert_eq "${_probe_version_key} rejects unsafe version syntax" \
+        "1|swarm-core: invalid-profiles" \
+        "${rc}|$(cut -d: -f1-2 "$TMPDIR/probe-unsafe-version.err")"
+done
+
+cat > "$TMPDIR/probe-conflicting-versions.json" <<'EOF'
+[
+  {"driver":"fake","model":"fake-a","auth":"none","pi_version":"1.0.0"},
+  {"driver":"fake","model":"fake-b","auth":"none","pi_version":"2.0.0"}
+]
+EOF
+rc=0
+PATH="$_probe_bin:$PATH" DOCKER_CONTEXT=probe-test \
+    SWARM_PROJECT=probe-version-test \
+    "$TESTS_DIR/../libexec/probe" \
+    --profiles "$TMPDIR/probe-conflicting-versions.json" \
+    > "$TMPDIR/probe-conflicting-versions.out" \
+    2> "$TMPDIR/probe-conflicting-versions.err" || rc=$?
+assert_eq "probe rejects conflicting version pins before image build" \
+    "1|swarm-core: invalid-profiles" \
+    "${rc}|$(sed -n '$p' "$TMPDIR/probe-conflicting-versions.err" \
+        | cut -d: -f1-2)"
 
 echo ""
 echo "=== 66. Exact immutable image selection ==="

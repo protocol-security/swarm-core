@@ -52,6 +52,8 @@ if ! jq -ce '
   def bounded($n):
     type == "string" and length > 0 and length <= $n
     and (test("[[:cntrl:]]") | not);
+  def version_pin:
+    bounded(64) and test("\\A[0-9A-Za-z][0-9A-Za-z._+-]*\\z");
   def allowed_keys:
     (keys - ["access_program", "auth", "claude_code_version",
              "codex_cli_version", "driver", "effort", "model",
@@ -69,11 +71,11 @@ if ! jq -ce '
            or (.access_program | bounded(64)))
       and ((has("probe") | not) or (.probe | type == "boolean"))
       and ((has("claude_code_version") | not)
-           or (.claude_code_version | bounded(64)))
+           or (.claude_code_version | version_pin))
       and ((has("codex_cli_version") | not)
-           or (.codex_cli_version | bounded(64)))
+           or (.codex_cli_version | version_pin))
       and ((has("pi_version") | not)
-           or (.pi_version | bounded(64)))
+           or (.pi_version | version_pin))
       and (if has("access_program")
            then .driver == "codex-cli"
                 and .access_program == "daybreak_blue"
